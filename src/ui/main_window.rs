@@ -18,7 +18,8 @@ use std::thread::JoinHandle;
 
 use cpui::Waker;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
+    LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
@@ -26,11 +27,12 @@ use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessageW, KillTimer, MB_ICONINFORMATION, MB_OK, MSG, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
-    SetTimer, TranslateMessage, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_MBUTTONDOWN,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    FindWindowW, GetCursorPos, GetMessageW, KillTimer, MB_ICONINFORMATION, MB_OK, MSG,
+    MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, SetTimer, TranslateMessage,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_MBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_OVERLAPPED,
 };
 
 use crate::clean;
@@ -118,13 +120,20 @@ pub fn acquire_single_instance() -> bool {
     let mname = wide(&mutex_name);
     // SAFETY: 标准互斥量创建。
     let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, mname.as_ptr()) };
-    if mutex.is_null() {
-        return true;
-    }
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    let last_err = unsafe { GetLastError() };
+    // 当管理员实例已持有同名互斥量时，普通权限双击创建会返回 NULL + ERROR_ACCESS_DENIED；
+    // 必须按「已存在实例」统一唤醒现有主窗，避免放行启动重复进程。
+    let already_running = if mutex.is_null() {
+        last_err == ERROR_ACCESS_DENIED
+    } else if last_err == ERROR_ALREADY_EXISTS {
         unsafe {
             let _ = CloseHandle(mutex);
         }
+        true
+    } else {
+        false
+    };
+    if already_running {
         let cls = wide(CLASS_NAME);
         let existing = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
         if !existing.is_null() {
@@ -141,6 +150,9 @@ pub fn acquire_single_instance() -> bool {
             }
         }
         return false;
+    }
+    if mutex.is_null() {
+        return true;
     }
     let mut slot = INSTANCE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(old) = slot.replace(mutex as usize) {
@@ -498,6 +510,24 @@ fn run_tray_host(tx: mpsc::Sender<UiCommand>, waker: Waker) {
 
     let tb_name = wide("TaskbarCreated");
     let taskbar_msg = unsafe { RegisterWindowMessageW(tb_name.as_ptr()) };
+    // UIPI 放行：管理员高权限宿主必须显式放行来自中权限 Explorer 的 TaskbarCreated 广播
+    // 与双击唤醒消息 WM_APP_WAKE_MAIN，防止开机抢跑/资源管理器重启丢图标或双击唤不醒主窗。
+    unsafe {
+        if taskbar_msg != 0 {
+            let _ = ChangeWindowMessageFilterEx(
+                hwnd,
+                taskbar_msg,
+                MSGFLT_ALLOW,
+                std::ptr::null_mut(),
+            );
+        }
+        let _ = ChangeWindowMessageFilterEx(
+            hwnd,
+            ids::WM_APP_WAKE_MAIN,
+            MSGFLT_ALLOW,
+            std::ptr::null_mut(),
+        );
+    }
 
     HOST.with(|cell| {
         *cell.borrow_mut() = Some(HostContext {
@@ -570,7 +600,7 @@ fn handle_tray_action(action: u32) {
         0 => send_ui(UiCommand::ToggleMain),
         1 => send_ui(UiCommand::RunActiveProfileClean {
             source: "tray_quick",
-            skip_confirm: false,
+            skip_confirm: true,
         }),
         2 => {
             // 打开任务管理器

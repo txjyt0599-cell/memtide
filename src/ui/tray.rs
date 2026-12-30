@@ -138,12 +138,25 @@ pub fn invalidate() {
 }
 
 /// 刷新托盘图标与 tooltip：百分比变化才重画图标；tooltip 变了才修改 NIF_TIP。
+/// 若开机初期任务栏尚未就绪或 Explorer 重启导致托盘丢失，自动重新 `NIM_ADD` 自愈。
 /// 返回是否重画了图标。
 pub fn update(percent: u32, tip: &str) -> bool {
     let mut redrawn = false;
+    let need_create_hwnd: Option<HWND> = TRAY.with(|t| {
+        let st = t.borrow();
+        if !st.hwnd.is_null() && !st.added {
+            Some(st.hwnd)
+        } else {
+            None
+        }
+    });
+    if let Some(hwnd) = need_create_hwnd {
+        create(hwnd);
+    }
+
     TRAY.with(|t| {
         let mut st = t.borrow_mut();
-        if st.hwnd.is_null() {
+        if st.hwnd.is_null() || !st.added {
             return;
         }
         let pct = percent.min(100);
@@ -173,8 +186,8 @@ pub fn update(percent: u32, tip: &str) -> bool {
         n.szTip = st.tip;
         // SAFETY: n 在栈上且已完整初始化；Shell_NotifyIconW 只读。
         let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &n) };
-        if !new_icon.is_null() {
-            if ok != 0 {
+        if ok != 0 {
+            if !new_icon.is_null() {
                 let old = st.hicon;
                 st.hicon = new_icon;
                 st.icon_pct = pct;
@@ -182,17 +195,16 @@ pub fn update(percent: u32, tip: &str) -> bool {
                 if !old.is_null() && old != new_icon {
                     icon::destroy_icon(old);
                 }
-            } else {
-                // 修改失败：未接管新图标，立即释放避免泄漏。
-                icon::destroy_icon(new_icon);
-                // 任务栏重启后旧注册丢失 -> 重新 ADD（下一次 update 会补齐）
-                if !st.added {
-                    let hwnd = st.hwnd;
-                    st.added = false;
-                    drop(st);
-                    create(hwnd);
-                }
             }
+        } else {
+            // 修改失败（典型场景：Explorer 重启后旧托盘句柄失效）：释放未接管图标并立刻重新 ADD 自愈。
+            if !new_icon.is_null() {
+                icon::destroy_icon(new_icon);
+            }
+            let hwnd = st.hwnd;
+            st.added = false;
+            drop(st);
+            create(hwnd);
         }
     });
     redrawn

@@ -2387,7 +2387,9 @@ fn plan_to_snapshot(profile: &CleanProfile, plan: &Plan) -> PlanSnapshot {
             .into_iter()
             .map(str::to_string)
             .collect(),
-        global_ws_bypasses_protection: (plan.mask & clean::REDUCT_WORKINGSET) != 0,
+        // 仅当同时勾选「全局工作集清空 (0x01)」且启用 AI 保护时才存在保护冲突
+        global_ws_bypasses_protection: (plan.mask & clean::REDUCT_WORKINGSET) != 0
+            && profile.ai_protect_enable,
         auto_skip_reason: plan.auto_skip_reason.clone(),
         candidates,
         skipped_count: plan.skipped.len(),
@@ -3598,6 +3600,11 @@ mod tests {
         assert!(snap_conflict.global_ws_bypasses_protection);
         prof_conflict.ai_protect_enable = false;
         assert_eq!(effective_kernel_mask(&prof_conflict, true), 0xFF);
+        let snap_no_conflict = plan_to_snapshot(&prof_conflict, &plan_conflict);
+        assert!(
+            !snap_no_conflict.global_ws_bypasses_protection,
+            "关闭 AI 保护时勾选全局工作集不存在冲突，不得亮红字报警"
+        );
     }
 
     /// 定时自动清理门控与退避回归：

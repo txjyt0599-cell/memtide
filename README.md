@@ -46,8 +46,8 @@
 ## 快速使用（便携版 / 单文件）
 
 前往 [Releases](https://github.com/txjyt0599-cell/memtide/releases) 下载：
-- **`MemTide-v0.5.1-windows-x64-portable.zip`**：解压即用的完整便携包（内置 `memtide.exe` + `portable.dat`，全部配置与规则保存在程序同目录，零注册表残留）。
-- **`memtide-v0.5.1-windows-x64.exe`**：单文件可执行程序（内嵌图标、高 DPI 清单与 31 种语言包，无需任何外部 DLL；默认将配置保存至 `%APPDATA%\MemTide\`，放入空文件 `portable.dat` 或加 `-portable` 参数即可切换便携模式）。
+- **`MemTide-v0.5.2-windows-x64-portable.zip`**：解压即用的完整便携包（内置 `memtide.exe` + `portable.dat`，全部配置与规则保存在程序同目录，零注册表残留）。
+- **`memtide-v0.5.2-windows-x64.exe`**：单文件可执行程序（内嵌图标、高 DPI 清单与 31 种语言包，无需任何外部 DLL；默认将配置保存至 `%APPDATA%\MemTide\`，放入空文件 `portable.dat` 或加 `-portable` 参数即可切换便携模式）。
 
 > 提示：执行 Windows 内核内存清理、管理员开机自启或自动接管物理网卡 DNS 时，需要管理员权限（可在界面顶栏点击「提权运行」）。
 

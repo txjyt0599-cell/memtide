@@ -9,7 +9,13 @@ pub mod dns;
 pub mod hosts;
 pub mod popup;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(test))]
+use std::time::Duration;
+
 use serde_json::{Value, json};
+
+static GUARD_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// 供主界面、托盘浮窗与 `/v1/status` 消费的轻量守护运行态快照（零重计算）。
 #[derive(Debug, Clone, Default)]
@@ -149,6 +155,7 @@ pub fn status_json() -> Value {
 
 /// 启动后台守护组件（优先检测并自愈上次异常退出残留的网卡 DNS 备份；未开启时零钩子零唤醒）。
 pub fn init() {
+    GUARD_SHUTTING_DOWN.store(false, Ordering::SeqCst);
     dns::recover_orphaned_dns_backup_on_startup();
     popup::init();
 
@@ -160,8 +167,37 @@ pub fn init() {
                 let _ = std::thread::Builder::new()
                     .name("dns-autostart".to_string())
                     .spawn(move || {
-                        if let Err(e) = dns::start_or_reload(&mut cfg) {
-                            crate::log::error(&format!("dns autostart failed: {e}"));
+                        // 开机登录初期物理网卡可能尚未 Up / DHCP 尚未就绪，失败时按短退避最多重试 4 轮
+                        let backoffs = [3u64, 5, 8, 12];
+                        let mut attempt = 0usize;
+                        loop {
+                            if GUARD_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            match dns::start_or_reload(&mut cfg) {
+                                Ok(_) => return,
+                                Err(e) => {
+                                    if attempt >= backoffs.len() {
+                                        crate::log::error(&format!(
+                                            "dns autostart failed after {} retries: {e}",
+                                            backoffs.len()
+                                        ));
+                                        return;
+                                    }
+                                    let wait_secs = backoffs[attempt];
+                                    attempt += 1;
+                                    crate::log::info(&format!(
+                                        "dns autostart retry {attempt}/{} in {wait_secs}s: {e}",
+                                        backoffs.len()
+                                    ));
+                                    for _ in 0..(wait_secs * 4) {
+                                        if GUARD_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                                            return;
+                                        }
+                                        std::thread::sleep(Duration::from_millis(250));
+                                    }
+                                }
+                            }
                         }
                     });
             }
@@ -171,6 +207,7 @@ pub fn init() {
 
 /// 优雅关闭后台守护组件（先还原被接管的物理网卡 DNS 再关本地 53 端口，解除 WinEventHook）。
 pub fn shutdown() {
+    GUARD_SHUTTING_DOWN.store(true, Ordering::SeqCst);
     dns::stop();
     popup::shutdown();
 }

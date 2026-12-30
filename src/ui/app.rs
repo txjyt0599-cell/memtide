@@ -535,7 +535,9 @@ impl MemTideApp {
                     self.cleaning = false;
                     self.last_feedback =
                         Some((headline.clone(), detail.clone(), tone, Instant::now()));
-                    self.pending_toasts.push((headline, detail, tone));
+                    if self.main_window_open {
+                        self.pending_toasts.push((headline, detail, tone));
+                    }
                 }
                 WorkerEvent::GuardPickTick(sec) => {
                     self.cfg.guard.picker_countdown = Some(sec);
@@ -1201,9 +1203,10 @@ impl MemTideApp {
                     wake_needed = true;
                 }
                 TrayMenuAction::RunActiveProfileClean => {
+                    // 托盘右键「立即清理」直接后台静默执行，不再强弹主窗口二次确认
                     self.pending_tray_cmds.push(UiCommand::RunActiveProfileClean {
                         source: "tray_menu",
-                        skip_confirm: false,
+                        skip_confirm: true,
                     });
                     wake_needed = true;
                 }

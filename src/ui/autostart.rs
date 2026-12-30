@@ -15,16 +15,23 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, LocalFree};
 use windows_sys::Win32::Globalization::{
     CP_ACP, CP_OEMCP, GetLocaleInfoEx, LOCALE_IDEFAULTANSICODEPAGE, LOCALE_IDEFAULTCODEPAGE,
     LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_RETURN_NUMBER, MB_ERR_INVALID_CHARS, MultiByteToWideChar,
 };
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, REG_SZ, RegCloseKey,
     RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn ConvertSidToStringSidW(sid: *mut core::ffi::c_void, string_sid: *mut *mut u16) -> i32;
+}
 
 use crate::sysinfo;
 
@@ -302,7 +309,66 @@ fn schtasks_path() -> PathBuf {
     root.join("System32").join("schtasks.exe")
 }
 
+/// 查询当前进程令牌的用户不可变 SID（如 `S-1-5-21-...-500`），避免计算机改名后 `<LogonTrigger><UserId>` 失效。
+fn current_user_sid() -> Option<String> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: GetCurrentProcess 返回伪句柄；token 成功后于函数末尾关闭。
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut needed: u32 = 0;
+    unsafe {
+        let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 || needed > 64 * 1024 {
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: GetTokenInformation(TokenUser) 写入对齐的 TOKEN_USER 前缀。
+    let user_sid = unsafe { (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+    if user_sid.is_null() {
+        return None;
+    }
+    let mut wide_ptr: *mut u16 = std::ptr::null_mut();
+    // SAFETY: ConvertSidToStringSidW 由系统 LocalAlloc 分配宽串，下方用 LocalFree 释放。
+    if unsafe { ConvertSidToStringSidW(user_sid, &mut wide_ptr) } == 0 || wide_ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while len < 256 && *wide_ptr.add(len) != 0 {
+            len += 1;
+        }
+    }
+    let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(wide_ptr, len) });
+    unsafe {
+        let _ = LocalFree(wide_ptr.cast());
+    }
+    (!s.is_empty()).then_some(s)
+}
+
 fn current_user_id() -> Option<String> {
+    if let Some(sid) = current_user_sid() {
+        return Some(sid);
+    }
     let user = std::env::var("USERNAME").ok()?.trim().to_string();
     if user.is_empty() {
         return None;
@@ -349,8 +415,13 @@ fn build_task_xml(
     on_logon: bool,
     description: &str,
 ) -> String {
-    let exe_esc = xml_escape(exe);
-    let dir = Path::new(exe)
+    let exe_clean = exe.trim().trim_matches('"');
+    let exe_cmd = if exe_clean.contains(' ') {
+        format!("\"{}\"", xml_escape(exe_clean))
+    } else {
+        xml_escape(exe_clean)
+    };
+    let dir = Path::new(exe_clean)
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -367,10 +438,12 @@ fn build_task_xml(
             .filter(|u| !u.trim().is_empty())
             .map(|u| format!("      <UserId>{}</UserId>\r\n", xml_escape(u.trim())))
             .unwrap_or_default();
+        // 延迟 5 秒拉起：让桌面任务栏与物理网卡先完成初始化，避免开机第 1 秒竞态。
         format!(
             "    <LogonTrigger>\r\n\
              {trig_user}\
              \x20     <Enabled>true</Enabled>\r\n\
+             \x20     <Delay>PT5S</Delay>\r\n\
              \x20   </LogonTrigger>\r\n"
         )
     } else {
@@ -424,7 +497,7 @@ fn build_task_xml(
          \x20 </Settings>\r\n\
          \x20 <Actions Context=\"Author\">\r\n\
          \x20   <Exec>\r\n\
-         \x20     <Command>{exe_esc}</Command>\r\n\
+         \x20     <Command>{exe_cmd}</Command>\r\n\
          {args_xml}\
          {wd_xml}\
          \x20   </Exec>\r\n\
@@ -952,7 +1025,7 @@ mod tests {
 
     #[test]
     fn task_xml_builds_and_matches_unicode_and_special_paths() {
-        let exe = r"C:\Tools\MemTide-中文目录\R&D\memtide.exe";
+        let exe = r"C:\Program Files\MemTide-中文目录\R&D\memtide.exe";
         let xml = build_task_xml(
             exe,
             Some("-minimized"),
@@ -961,11 +1034,16 @@ mod tests {
             "Elevated logon",
         );
         assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains("<Delay>PT5S</Delay>"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(xml.contains("<Arguments>-minimized</Arguments>"));
-        assert!(xml.contains("R&amp;D"));
+        assert!(xml.contains("<Command>\"C:\\Program Files\\MemTide-中文目录\\R&amp;D\\memtide.exe\"</Command>"));
         assert!(task_xml_matches_exe(&xml, exe));
         assert!(!task_xml_matches_exe(&xml, r"C:\other\memtide.exe"));
+        assert!(
+            current_user_sid().is_some_and(|s| s.starts_with("S-1-")),
+            "current_user_sid must resolve valid Windows SID"
+        );
 
         // UTF-16LE BOM 编解码往返
         let bytes = encode_utf16le_bom(&xml);

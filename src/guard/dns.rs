@@ -496,8 +496,12 @@ pub fn save_backup_to_path(path: &Path, backup: &SystemDnsBackupFile) -> Result<
 }
 
 fn run_hidden_powershell(script: &str) -> Result<String, String> {
+    // 显式切 UTF-8 输出编码，避免中文 Windows 默认 CP936/GBK 导致网卡名（如“以太网”）乱码。
+    let full = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; {script}"
+    );
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &full])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("调用 PowerShell 失败：{e}"))?;

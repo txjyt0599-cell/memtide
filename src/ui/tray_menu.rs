@@ -781,7 +781,8 @@ fn render_quick_tune_page(
                 }
             });
 
-            if (cfg.store.active_profile().kernel_mask & clean::REDUCT_WORKINGSET) != 0 {
+            let active_p = cfg.store.active_profile();
+            if (active_p.kernel_mask & clean::REDUCT_WORKINGSET) != 0 && active_p.ai_protect_enable {
                 ui.text("⚠ 已勾选「工作集（全局）」：手动清理将无差别清空全机工作集，无法按逐进程名单保护 AI 模型权重（后台自动清理在开启 AI 保护时会自动剥离此项）。")
                     .text_sm()
                     .text_color(t.danger);

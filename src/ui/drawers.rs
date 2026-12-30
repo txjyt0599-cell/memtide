@@ -781,7 +781,8 @@ fn render_rules_tab(
                     clean::REDUCT_WORKINGSET,
                 ];
                 let mask_now = cfg.store.active_profile().kernel_mask;
-                if (mask_now & clean::REDUCT_WORKINGSET) != 0 {
+                let ai_protect_now = cfg.store.active_profile().ai_protect_enable;
+                if (mask_now & clean::REDUCT_WORKINGSET) != 0 && ai_protect_now {
                     ui.alert(
                         "冲突提示：已勾选「工作集（全局）」。该内核动作对全机无差别生效，逐进程 AI 保护与权重常驻无法排除此步骤（后台自动清理开启 AI 保护时自动剥离此项；手动清理仍按您的勾选执行）。",
                     )
