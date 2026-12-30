@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.5.1 (2026-12-31)
+
+- **主窗口布局升级（顶部场景栏动线）**
+  - 将「`日常` / `AI 工作` / `游戏` / `极限回收`」四场景分段切换器与单行策略摘要上移至标题栏正下方，核心遥测表盘与 60 秒实时曲线居中展示，底部收束为「护盾 / 五维反馈淡色状态胶囊」与「立即清理 / 预览候选」双按钮行，在 `548×558` 默认窗口内暗色 / 亮色全态零滚动条。
+- **Brilliance (Radiance) & Strata / PolyStrata 本地模型全链路保护**
+  - 内置 AI 画像新增覆盖 **Brilliance / Radiance**（`radiance*.exe`、`rad-sidecar*`、`rad-drafter*`、`rad-convert*`、`rad-kbench*`、`Brilliance*.exe`、`brl-stacks.exe` 及 Python 辅助进程）与 **Strata / PolyStrata**（`strata*.exe`、`polystrata*.exe` 及 `python -m serve.server --engine strata` / `polystrata` / `strata_server`）。
+  - 闲置权重保护（`ai_mmap_model_protected`）同步覆盖原生 mmap 宿主与 Python 进程内直载模型服务端（Strata / PolyStrata / vLLM / SGLang / ExLlama / TabbyAPI），即便在 `极限回收` 启用私有页修剪时也默认不踢出已加载模型权重。
+  - **EcoQoS 节能豁免增强**：常驻已加载模型的 `AiIdle` 推理宿主自动豁免后台节能节流，避免等待下一轮对话时被降级至 `IDLE_PRIORITY_CLASS` 拖慢首字延迟。
+  - 桌面弹窗守护硬保护名单同步补充 `radiance*.exe`、`brilliance*.exe`、`strata*.exe`、`polystrata*.exe`。
+- **Windows 11 任务栏 / Alt+Tab 图标显式绑定**
+  - 无边框主窗口首帧显式设置 `WM_SETICON(ICON_BIG / ICON_SMALL)` 与窗口类 `GCLP_HICON / GCLP_HICONSM`，修复部分系统下任务栏图标回退到壳缓存旧图标的问题。
+
 ## v0.5.0 (2026-12-30)
 
 MemTide 首个公开开源版本，整合全部内存治理、AI 保护、后台节能、轻量守护与 Agent/MCP 能力：

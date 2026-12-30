@@ -524,7 +524,16 @@ impl Rules {
                 prot("elasticsearch*.exe", "local database"),
             ],
             ai: vec![
-                // ── 主流本地大模型 / 绘图 / 语音推理引擎 ──
+                // ── 主流本地大模型 / 绘图 / 语音推理引擎（含 Brilliance/Radiance、Strata/PolyStrata 等） ──
+                ai_name("radiance*.exe"),
+                ai_name("rad-sidecar*.exe"),
+                ai_name("rad-drafter*.exe"),
+                ai_name("rad-convert*.exe"),
+                ai_name("rad-kbench*.exe"),
+                ai_name("Brilliance*.exe"),
+                ai_name("brl-stacks.exe"),
+                ai_name("strata*.exe"),
+                ai_name("polystrata*.exe"),
                 ai_name("llama-server*.exe"),
                 ai_name("llama-cli*.exe"),
                 ai_name("llama-bench*.exe"),
@@ -553,6 +562,11 @@ impl Rules {
                 // ── Python AI 后端与推理服务（按命令行精准识别） ──
                 ai_py("ComfyUI"),
                 ai_py("main.py"),
+                ai_py("brilliance"),
+                ai_py("radiance"),
+                ai_py("polystrata"),
+                ai_py("--engine strata"),
+                ai_py("strata_server"),
                 ai_py("gpt-sovits"),
                 ai_py("gpt_sovits"),
                 ai_py("faster_whisper"),
@@ -888,11 +902,16 @@ pub fn builtin_rule_stats() -> (usize, usize) {
     (b.protect.len(), b.ai.len())
 }
 
-/// mmap 大模型权重宿主进程：GGUF 等权重映射在 Windows 里记为共享/文件后备页，
-/// 空闲时做 `EmptyWorkingSet` 会把权重踢出 RAM 造成下次推理重新读盘，默认保护免修剪。
+/// mmap / 常驻大模型权重宿主进程：GGUF/.rad/权重映射在 Windows 里记为共享/文件后备页，
+/// 空闲时做 `EmptyWorkingSet` 会把权重踢出 RAM 造成下次推理重新读盘，默认保护免修剪且免 EcoQoS 节流。
 fn is_mmap_model_profile(info: &ProcInfo) -> bool {
     const PATTERNS: &[&str] = &[
-        // llama.cpp / Ollama 原生推理宿主
+        // Brilliance (Radiance) / Strata (PolyStrata) / llama.cpp / Ollama 原生推理宿主
+        "radiance*.exe",
+        "rad-sidecar*.exe",
+        "rad-drafter*.exe",
+        "strata*.exe",
+        "polystrata*.exe",
         "llama-server*.exe",
         "llama-cli*.exe",
         "llama-bench*.exe",
@@ -911,7 +930,26 @@ fn is_mmap_model_profile(info: &ProcInfo) -> bool {
         "whisper-server*.exe",
         "whisper-cli*.exe",
     ];
-    PATTERNS.iter().any(|p| glob_match(p, &info.name))
+    if PATTERNS.iter().any(|p| glob_match(p, &info.name)) {
+        return true;
+    }
+    // Python 进程内直载模型权重的推理服务端（如 Strata/PolyStrata `serve.server --engine strata`、vLLM、SGLang、ExLlama、TabbyAPI）
+    if glob_match("python*.exe", &info.name) && !info.cmdline.is_empty() {
+        let cmd = info.cmdline.to_lowercase();
+        const PY_MODEL_SERVERS: &[&str] = &[
+            "polystrata",
+            "--engine strata",
+            "strata_server",
+            "vllm",
+            "sglang",
+            "exllama",
+            "tabbyapi",
+        ];
+        if PY_MODEL_SERVERS.iter().any(|k| cmd.contains(k)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 基于 `ppid` 沿父子关系 BFS 收集后代 PID（跳过 0/4 与通用系统外壳，防止扩散到整个桌面）。
@@ -1684,7 +1722,7 @@ fn plan_notes() -> Vec<&'static str> {
         "execution order is trim -> cooperative release -> kernel clean last",
         "shared_dominant requires both shared_ratio >= SharedRatioThreshold AND private_ws <= MaxSafePrivateWsMb (EmptyWorkingSet trims all trimmable pages of the matched process)",
         "full trim (private-dominated) is controlled independently by TrimAllowPrivate (no longer locked to mode=deep); it may compress or page out private dirty pages",
-        "mmap AI runtimes (llama-server/ollama/koboldcpp/sd.exe/whisper-server) skip EmptyWorkingSet while AiIdle unless AllowAiWeightTrim=true",
+        "mmap AI runtimes (Brilliance/Radiance/Strata/PolyStrata/llama-server/ollama/koboldcpp/sd.exe/whisper-server) skip EmptyWorkingSet while AiIdle unless AllowAiWeightTrim=true",
         "cooperative release checks ComfyUI GET /queue for empty running+pending before POST /free (loopback only, unload_models=false by default)",
         "System/Self/Protected/AiBusy take precedence over Foreground and can never be bypassed by trim_allow",
     ]
@@ -3040,7 +3078,19 @@ fn api_clean_with_inv(req: &Value, cfg: &Config, inv: Arc<Inventory>) -> Value {
     })
 }
 
-/// 供 `energy.rs` 使用的非前台豁免 PID 集合（System / Self / Protected / AiBusy / Busy）。
+/// 纯判定：进程是否应从 EcoQoS 后台节流中豁免（含 System/Self/Protected/AiBusy/Busy 及常驻模型权重宿主 AiIdle）。
+fn is_throttle_exempt(info: &ProcInfo, cls: &Classification) -> bool {
+    matches!(
+        cls.class,
+        ProcClass::System
+            | ProcClass::SelfProc
+            | ProcClass::Protected
+            | ProcClass::AiBusy
+            | ProcClass::Busy
+    ) || (cls.class == ProcClass::AiIdle && is_mmap_model_profile(info))
+}
+
+/// 供 `energy.rs` 使用的非前台豁免 PID 集合（System / Self / Protected / AiBusy / Busy / 常驻模型宿主 AiIdle）。
 /// 刻意不包含 `Foreground`：前台切换由 `energy.rs` 独立跟踪并决定解节流与 pending 节流，
 /// 避免把当前前台误判成永久 bypass。
 pub fn throttle_exempt_pids() -> HashSet<u32> {
@@ -3064,15 +3114,7 @@ pub fn throttle_exempt_pids() -> HashSet<u32> {
     let mut set = HashSet::new();
     for p in &inv.processes {
         let c = classify(p, &ctx);
-        let exempt = matches!(
-            c.class,
-            ProcClass::System
-                | ProcClass::SelfProc
-                | ProcClass::Protected
-                | ProcClass::AiBusy
-                | ProcClass::Busy
-        );
-        if exempt {
+        if is_throttle_exempt(p, &c) {
             set.insert(p.pid);
         }
     }
@@ -3359,36 +3401,74 @@ mod tests {
         let cfg = Config::default();
         let rules = Rules::builtin();
 
-        // 1) 主流本地大模型 / 绘图 / 语音引擎均识别为 AI 并保护 mmap 权重
+        // 1) 主流本地大模型 / 绘图 / 语音引擎（含 Brilliance/Radiance 与 Strata/PolyStrata）均识别为 AI 并保护权重与 EcoQoS
         let mut llama_busy = idle_shared(9001, "llama-server.exe", 4096, 95);
         llama_busy.cpu_percent = 12.0;
         llama_busy.idle_seconds = 0;
         let ollama_idle = idle_shared(9002, "ollama_llama_server.exe", 2048, 95);
         let kobold_idle = idle_shared(9003, "koboldcpp.exe", 2048, 95);
+        let radiance_idle = idle_shared(9011, "radiance.exe", 8192, 95);
+        let brl_desktop = idle_shared(9012, "Brilliance Desktop.exe", 256, 85);
+        let strata_poly_idle = idle_shared(9013, "strata-poly.exe", 4096, 95);
+        let mut strata_py_idle = idle_shared(9014, "python.exe", 1024, 30);
+        strata_py_idle.cmdline =
+            r#"C:\AI\Strata\python.exe -m serve.server --engine strata --config runtime.json"#.into();
         let mut sovits = idle_shared(9004, "python.exe", 512, 85);
         sovits.cmdline = r#"C:\AI\GPT-SoVITS\runtime\python.exe api_v2.py"#.into();
         sovits.cpu_percent = 8.0;
         sovits.idle_seconds = 0;
         let lmstudio = idle_shared(9005, "LM Studio.exe", 512, 85);
 
-        let inv_ai = inv_with(vec![llama_busy, ollama_idle, kobold_idle, sovits, lmstudio], 50.0);
+        let inv_ai = inv_with(
+            vec![
+                llama_busy,
+                ollama_idle,
+                kobold_idle,
+                radiance_idle,
+                brl_desktop,
+                strata_poly_idle,
+                strata_py_idle,
+                sovits,
+                lmstudio,
+            ],
+            50.0,
+        );
         let c_ai = build_classify_ctx(&inv_ai, &cfg, &rules, 999_999, 1, None, false);
         assert_eq!(classify(&inv_ai.processes[0], &c_ai).class, ProcClass::AiBusy);
         assert_eq!(classify(&inv_ai.processes[1], &c_ai).class, ProcClass::AiIdle);
         assert_eq!(classify(&inv_ai.processes[2], &c_ai).class, ProcClass::AiIdle);
-        assert_eq!(classify(&inv_ai.processes[3], &c_ai).class, ProcClass::AiBusy);
+        assert_eq!(classify(&inv_ai.processes[3], &c_ai).class, ProcClass::AiIdle);
         assert_eq!(classify(&inv_ai.processes[4], &c_ai).class, ProcClass::AiIdle);
+        assert_eq!(classify(&inv_ai.processes[5], &c_ai).class, ProcClass::AiIdle);
+        assert_eq!(classify(&inv_ai.processes[6], &c_ai).class, ProcClass::AiIdle);
+        assert_eq!(classify(&inv_ai.processes[7], &c_ai).class, ProcClass::AiBusy);
+        assert_eq!(classify(&inv_ai.processes[8], &c_ai).class, ProcClass::AiIdle);
 
-        let plan_ai = build_plan(&inv_ai, &cfg, &rules, &opts(Mode::Standard));
-        assert!(
-            plan_ai
-                .skipped
-                .iter()
-                .filter(|s| s.reason == "ai_mmap_model_protected")
-                .count()
-                >= 2,
-            "Ollama 与 KoboldCpp 闲置时也应走 mmap 权重免修剪保护"
-        );
+        for idx in [0usize, 1, 2, 3, 5, 6] {
+            let p = &inv_ai.processes[idx];
+            let cls = classify(p, &c_ai);
+            assert!(
+                is_throttle_exempt(p, &cls),
+                "模型宿主 {} 必须豁免 EcoQoS 后台节流",
+                p.name
+            );
+        }
+
+        let cfg_extreme = Config { trim_allow_private: true, ..Config::default() };
+        let plan_ai = build_plan(&inv_ai, &cfg_extreme, &rules, &opts(Mode::Deep));
+        for protected_pid in [9002u32, 9003, 9011, 9013, 9014] {
+            assert!(
+                plan_ai
+                    .skipped
+                    .iter()
+                    .any(|s| s.pid == protected_pid && s.reason == "ai_mmap_model_protected"),
+                "PID {protected_pid} 闲置时也应走模型权重免修剪保护"
+            );
+            assert!(
+                !plan_ai.items.iter().any(|it| it.pid == protected_pid),
+                "PID {protected_pid} 绝不可进入修剪候选"
+            );
+        }
 
         // 2) 公开防误杀规则：反作弊 / 虚拟化 / 实时音视频串流 / 网络代理 / 中文输入法
         let guarded = vec![

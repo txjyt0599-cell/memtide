@@ -2,9 +2,10 @@
 //!
 //! 视觉与交互骨架：
 //! 1. 顶部无边框一体化标题栏（Win11 原生圆角与阴影，`.drag_window()` 拖拽，含权限胶囊与主题/置顶/最小化/收至托盘）；
-//! 2. 核心遥测舞台（左：240° 弹簧缓动物理内存圆弧仪表盘；右：60 秒渐变趋势折线 + 页面文件/系统缓存细进度条）；
-//! 3. 聚焦清理台（日常 / AI 工作 / 游戏 / 极限回收 独立场景切换器 + 主 CTA「立即清理」+ 只读「预览候选」+ 诚实五维结果条）；
-//! 4. 底部统一抽屉入口栏（把清理策略/8 项系统区域、EcoQoS 节能、Agent/MCP、常规与托盘全部收拢进单一右滑总控抽屉，主页零杂乱）。
+//! 2. 顶部全局场景切换栏（日常 / AI 工作 / 游戏 / 极限回收 独立场景切换器 + 单行策略摘要，一眼定调）；
+//! 3. 核心遥测舞台（左：240° 弹簧缓动物理内存圆弧仪表盘；右：60 秒渐变趋势折线 + 页面文件/系统缓存细进度条）；
+//! 4. 聚焦操作区（安全护盾 / 诚实五维反馈胶囊条 + 主 CTA「立即清理」+ 只读「预览候选」）；
+//! 5. 底部统一抽屉入口栏（把清理策略/8 项系统区域、守护、EcoQoS 节能、Agent/MCP、偏好全部收拢进单一右滑总控抽屉，主页零杂乱）。
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -763,6 +764,39 @@ impl MemTideApp {
             });
     }
 
+    /// 顶部全局场景切换栏（日常 / AI 工作 / 游戏 / 极限回收 + 单行策略摘要）。
+    fn render_profile_bar(&mut self, ui: &mut Ui<'_>) {
+        let prev_active = self.cfg.store.active;
+
+        ui.column().w_fill().gap(6).children(|ui| {
+            // 全局场景切换器（独立持久化且热键/托盘/自动共享）
+            ui.segmented(&mut self.cfg.store.active)
+                .w_fill()
+                .aria_label("清理场景")
+                .children(|g| {
+                    for id in ProfileId::ALL {
+                        g.item(id, id.label());
+                    }
+                });
+            if self.cfg.store.active != prev_active {
+                if let Err(e) = self.cfg.persist_profiles() {
+                    self.pending_toasts.push((
+                        "保存场景切换失败".to_string(),
+                        Some(e),
+                        Tone::Danger,
+                    ));
+                }
+                self.plan_preview = None;
+                main_window::post_tray_refresh();
+            }
+
+            let summary = self.cfg.store.active_profile().action_summary();
+            ui.row().w_fill().px(2).children(|ui| {
+                ui.text(summary).text_sm().muted().truncate();
+            });
+        });
+    }
+
     fn render_telemetry_stage(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
         let phys = &self.mem.physical_memory;
@@ -844,140 +878,128 @@ impl MemTideApp {
 
     fn render_action_deck(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
-        let prev_active = self.cfg.store.active;
+        let active_profile = self.cfg.store.active_profile().clone();
 
-        ui.column()
-            .w_fill()
-            .p(14)
-            .gap(10)
-            .bg(t.surface)
-            .border(1, t.border)
-            .rounded_lg()
-            .children(|ui| {
-                // 全局场景切换器（日常 / AI 工作 / 游戏 / 极限回收，独立持久化且热键/托盘/自动共享）
-                ui.segmented(&mut self.cfg.store.active)
+        ui.column().w_fill().gap(10).children(|ui| {
+            // 实时状态 / 诚实五维清理结果反馈胶囊条
+            if let Some((ref text, ref detail, tone, at)) = self.last_feedback
+                && at.elapsed() < Duration::from_secs(120)
+            {
+                let banner_color = match tone {
+                    Tone::Success => t.success,
+                    Tone::Warning => t.warning,
+                    Tone::Danger => t.danger,
+                    _ => t.accent,
+                };
+                ui.column()
                     .w_fill()
-                    .aria_label("清理场景")
-                    .children(|g| {
-                        for id in ProfileId::ALL {
-                            g.item(id, id.label());
-                        }
-                    });
-                if self.cfg.store.active != prev_active {
-                    if let Err(e) = self.cfg.persist_profiles() {
-                        self.pending_toasts.push((
-                            "保存场景切换失败".to_string(),
-                            Some(e),
-                            Tone::Danger,
-                        ));
-                    }
-                    self.plan_preview = None;
-                    main_window::post_tray_refresh();
-                }
-
-                let active_profile = self.cfg.store.active_profile().clone();
-                ui.text(active_profile.action_summary()).text_sm().muted();
-
-                // 核心操作行：主 CTA + 只读预览（二者完全共享同一场景配置）
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    let cta_label = if !self.snap.elevated {
-                        "提权运行（保留当前配置）".to_string()
-                    } else if self.cleaning {
-                        "正在清理…".to_string()
-                    } else {
-                        format!("立即清理 · {}", active_profile.id.label())
-                    };
-
-                    if ui
-                        .button(&cta_label)
-                        .icon(IconName::Zap)
-                        .primary()
-                        .large()
-                        .w_fill()
-                        .loading(self.cleaning)
-                        .clicked()
-                    {
-                        self.request_clean(
-                            PendingClean {
-                                profile: active_profile.clone(),
-                                reason: "ui_manual",
-                                preview_caps: None,
-                            },
-                            false,
-                        );
-                    }
-
-                    if ui
-                        .button("预览候选")
-                        .icon(IconName::Eye)
-                        .outline()
-                        .large()
-                        .loading(self.planning)
-                        .tooltip("只读扫描当前场景的完整候选清单、内核区域与保护名单（预览即所清）")
-                        .clicked()
-                    {
-                        self.spawn_plan_preview();
-                    }
-                });
-
-                // 实时状态 / 诚实五维清理结果反馈条
-                ui.column().w_fill().pt(2).gap(2).children(|ui| {
-                    if let Some((ref text, ref detail, tone, at)) = self.last_feedback
-                        && at.elapsed() < Duration::from_secs(120)
-                    {
-                        let color = match tone {
-                            Tone::Success => t.success,
-                            Tone::Warning => t.warning,
-                            Tone::Danger => t.danger,
-                            _ => t.muted_foreground,
-                        };
+                    .px(12)
+                    .py(8)
+                    .gap(2)
+                    .rounded_md()
+                    .bg(banner_color.alpha(0.10))
+                    .border(1, banner_color.alpha(0.28))
+                    .children(|ui| {
                         ui.row().gap(6).items_center().w_fill().children(|ui| {
-                            draw_status_dot(ui, color, false);
-                            ui.text(text).text_sm().text_color(color).truncate();
+                            draw_status_dot(ui, banner_color, false);
+                            ui.text(text).text_sm().font_medium().text_color(banner_color).truncate();
                         });
                         if let Some(d) = detail {
                             ui.text(d).text_sm().mono().muted().truncate();
                         }
-                    } else {
-                        let status_msg = if self.snap.ai_busy_count > 0 {
-                            format!(
-                                "检测到 {} 个 AI 活跃进程已保护{} · 可回收约 {}",
-                                self.snap.ai_busy_count,
-                                if active_profile.ai_busy_blocks_auto {
-                                    "（暂停自动）"
-                                } else {
-                                    "（其余可清）"
-                                },
-                                format_bytes(self.snap.reclaimable_bytes)
-                            )
-                        } else if self.snap.bounce_cooled_count > 0 {
-                            format!(
-                                "护盾保护 {} 进程 · 回涨冷却 {} 进程 · 可回收约 {}",
-                                self.snap.protected_count,
-                                self.snap.bounce_cooled_count,
-                                format_bytes(self.snap.reclaimable_bytes)
-                            )
-                        } else if self.snap.protected_count > 0 {
-                            format!(
-                                "安全护盾生效 · 已保护 {} 个关键进程 · 可回收约 {}",
-                                self.snap.protected_count,
-                                format_bytes(self.snap.reclaimable_bytes)
-                            )
+                    });
+            } else {
+                let status_msg = if self.snap.ai_busy_count > 0 {
+                    format!(
+                        "检测到 {} 个 AI 活跃进程已保护{} · 可回收约 {}",
+                        self.snap.ai_busy_count,
+                        if active_profile.ai_busy_blocks_auto {
+                            "（暂停自动）"
                         } else {
-                            format!("监控 {} 个进程 · 待命", self.snap.total_procs)
-                        };
-                        let dot_color = if self.snap.ai_busy_count > 0 {
-                            t.warning
-                        } else {
-                            t.success
-                        };
-                        ui.row().gap(6).items_center().w_fill().children(|ui| {
-                            draw_status_dot(ui, dot_color, self.snap.ai_busy_count > 0);
-                            ui.text(status_msg).text_sm().muted().truncate();
-                        });
-                    }
-                });
+                            "（其余可清）"
+                        },
+                        format_bytes(self.snap.reclaimable_bytes)
+                    )
+                } else if self.snap.bounce_cooled_count > 0 {
+                    format!(
+                        "护盾保护 {} 进程 · 回涨冷却 {} 进程 · 可回收约 {}",
+                        self.snap.protected_count,
+                        self.snap.bounce_cooled_count,
+                        format_bytes(self.snap.reclaimable_bytes)
+                    )
+                } else if self.snap.protected_count > 0 {
+                    format!(
+                        "安全护盾生效 · 已保护 {} 个关键进程 · 可回收约 {}",
+                        self.snap.protected_count,
+                        format_bytes(self.snap.reclaimable_bytes)
+                    )
+                } else {
+                    format!("监控 {} 个进程 · 待命", self.snap.total_procs)
+                };
+                let banner_color = if self.snap.ai_busy_count > 0 {
+                    t.warning
+                } else if self.snap.protected_count > 0 {
+                    t.success
+                } else {
+                    t.accent
+                };
+                ui.row()
+                    .w_fill()
+                    .px(12)
+                    .py(8)
+                    .gap(8)
+                    .items_center()
+                    .rounded_md()
+                    .bg(banner_color.alpha(0.10))
+                    .border(1, banner_color.alpha(0.28))
+                    .children(|ui| {
+                        draw_status_dot(ui, banner_color, self.snap.ai_busy_count > 0);
+                        ui.text(status_msg).text_sm().truncate();
+                    });
+            }
+
+            // 核心操作行：主 CTA + 只读预览（二者完全共享同一场景配置）
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                let cta_label = if !self.snap.elevated {
+                    "提权运行（保留当前配置）".to_string()
+                } else if self.cleaning {
+                    "正在清理…".to_string()
+                } else {
+                    format!("立即清理 · {}", active_profile.id.label())
+                };
+
+                if ui
+                    .button(&cta_label)
+                    .icon(IconName::Zap)
+                    .primary()
+                    .large()
+                    .w_fill()
+                    .loading(self.cleaning)
+                    .clicked()
+                {
+                    self.request_clean(
+                        PendingClean {
+                            profile: active_profile.clone(),
+                            reason: "ui_manual",
+                            preview_caps: None,
+                        },
+                        false,
+                    );
+                }
+
+                if ui
+                    .button("预览候选")
+                    .icon(IconName::Eye)
+                    .outline()
+                    .large()
+                    .loading(self.planning)
+                    .tooltip("只读扫描当前场景的完整候选清单、内核区域与保护名单（预览即所清）")
+                    .clicked()
+                {
+                    self.spawn_plan_preview();
+                }
             });
+        });
     }
 
     /// 底部单一统一抽屉入口栏：把所有设置、规则、节能、Agent 统合进一排精致胶囊按钮。
@@ -1427,7 +1449,7 @@ impl App for MemTideApp {
                         .w_fill()
                         .px(14)
                         .py(if has_legacy { 10 } else { 14 })
-                        .gap(if has_legacy { 7 } else { 10 })
+                        .gap(if has_legacy { 8 } else { 12 })
                         .children(|ui| {
                             if has_legacy {
                                 ui.row()
@@ -1458,6 +1480,7 @@ impl App for MemTideApp {
                                         }
                                     });
                             }
+                            self.render_profile_bar(ui);
                             self.render_telemetry_stage(ui);
                             self.render_action_deck(ui);
                             self.render_unified_drawer_dock(ui);

@@ -16,14 +16,14 @@
 - **诚实五维结果反馈**：同时汇报物理内存净变化、工作集修剪汇总、内核清理步骤、协作释放结果与跳过明细；零内核区域且无候选进程时如实返回「无可清理项」。
 
 ### 2. 主流 AI 推理负载与 mmap 模型权重保护
-- 内置覆盖 **llama.cpp / llama-swap / ik_llama、Ollama、ComfyUI、KoboldCpp、LM Studio、Stable Diffusion (sd.cpp / WebUI / Forge / Fooocus / SwarmUI / InvokeAI)、Whisper.cpp / faster-whisper、GPT-SoVITS / Fish-Speech / CosyVoice / F5-TTS / IndexTTS、vLLM / SGLang / TabbyAPI / ExLlama / Jan / GPT4All / LocalAI** 等主流本地推理引擎。
-- **多维活跃感知**：结合 CPU、I/O 吞吐、父子进程树继承与 ComfyUI `/queue` 队列检测，精准识别 `AiBusy`；空闲原生 mmap 权重宿主默认免做 `EmptyWorkingSet`，防止把已加载的大模型权重踢出物理内存。
+- 内置覆盖 **llama.cpp / llama-swap / ik_llama、Brilliance (Radiance)、Strata / PolyStrata、Ollama、ComfyUI、KoboldCpp、LM Studio、Stable Diffusion (sd.cpp / WebUI / Forge / Fooocus / SwarmUI / InvokeAI)、Whisper.cpp / faster-whisper、GPT-SoVITS / Fish-Speech / CosyVoice / F5-TTS / IndexTTS、vLLM / SGLang / TabbyAPI / ExLlama / Jan / GPT4All / LocalAI** 等主流本地推理引擎。
+- **多维活跃感知与常驻权重保护**：结合 CPU、I/O 吞吐、父子进程树继承与 ComfyUI `/queue` 队列检测，精准识别 `AiBusy`；空闲原生 mmap 及进程内直载模型权重宿主默认免做 `EmptyWorkingSet`（防止把已加载的大模型权重踢出物理内存），且自动豁免 EcoQoS 后台节流以保障首字响应速度。
 - **ComfyUI 协作释放**：默认仅发送 `{"unload_models": false, "free_memory": true}` 清理显存/缓存而不卸载已加载模型（高风险卸载模型为独立显式开关，默认关闭）。
 - **广泛防误杀内建保护**：内置保护系统关键进程、常见反作弊内核（SGuard / ACE / HoYo / EAC / BattlEye / Vanguard / GameGuard / Nexon / FACEIT / EA / Ricochet）、虚拟化与 WSL（`vmmem*` / VMware / Hyper-V / Docker）、实时音视频与串流（OBS / Sunshine / Moonlight / Parsec / DAW）、代理与 VPN 隧道（Mihomo / Clash / sing-box / Xray / WireGuard / Tailscale）、Magpie、中文输入法与本地数据库；支持通过 `rules.json` 按进程名、命令行关键词或路径自定义扩展。
 
 ### 3. EcoQoS 后台节能节流
 - 复刻 EnergyStarX 前台实时解除节流与后台自动节流机制（`ProcessPowerThrottling` + `IDLE_PRIORITY_CLASS`），解除节流时恢复进程原始优先级类。
-- 自动豁免系统/受保护/前台/忙碌/AI 活跃进程，支持 `energy_whitelist.txt` 与 `energy_blacklist.txt`（支持 `*` / `?` 通配符与热重载）。
+- 自动豁免系统/受保护/前台/忙碌/AI 活跃及常驻模型权重宿主进程，支持 `energy_whitelist.txt` 与 `energy_blacklist.txt`（支持 `*` / `?` 通配符与热重载）。
 
 ### 4. 轻量守护 · 本地 DNS 广告过滤与桌面弹窗守护
 - **纯标准库本地 UDP DNS 广告过滤**（默认关闭，零 `tokio` / 零代理劫持 / 零根证书）：
@@ -36,7 +36,7 @@
   - 基于 `SetWinEventHook(EVENT_OBJECT_SHOW)` 内核事件驱动，关闭时零钩子零唤醒；支持边角小窗防误关、3 秒指针抓窗建规、火绒 JSON / 文本规则导入与一键「还原并加白名单」。
 
 ### 5. 现代化原生界面、极致低占用与 Agent / MCP 接口
-- **极简高信噪比 UI 与原创视觉体系**：548×558 原生无边框窗口（暗色 / 亮色 / 跟随系统）、原创纯代码绘制 `memtide.ico` 潮汐仪表盘图标、240° 矢量内存仪表盘与 60 秒实时曲线；所有复杂规则与参数收拢在 5 分类右滑总控抽屉（`策略` / `守护` / `节能` / `Agent` / `偏好`），主页零堆砌；搭配主题化 CPUI 托盘右键浮窗与「液面实时涨落」平滑抗锯齿托盘内存微徽章。
+- **极简高信噪比 UI 与原创视觉体系**：548×558 原生无边框窗口（暗色 / 亮色 / 跟随系统），采用「顶部场景切换栏 → 居中 240° 矢量内存仪表盘与 60 秒曲线 → 状态胶囊与一键清理 → 底部 5 分类抽屉入口」动线，原创纯代码绘制 `memtide.ico` 潮汐仪表盘图标；所有复杂规则与参数收拢在 5 分类右滑总控抽屉（`策略` / `守护` / `节能` / `Agent` / `偏好`），主页零堆砌；搭配主题化 CPUI 托盘右键浮窗与「液面实时涨落」平滑抗锯齿托盘内存微徽章。
 - **极致后台轻量化**：收至系统托盘时自动销毁窗口与渲染帧缓冲，空闲工作集约 2–4 MiB，点击托盘秒开。
 - **完整系统集成**：支持普通自启、免 UAC 管理员开机自启（`\MemTide_ElevatedAutorun`）、原版风格双击 SkipUAC（`\MemTide_SkipUAC`）、全局热键与 31 种内嵌语言包。
 - **回环 HTTP API + MCP stdio 桥**：可选开启 `127.0.0.1:<port>`（默认 `52427`）Bearer Token 鉴权接口（`/v1/status`、`/v1/plan`、`/v1/clean`），并提供 `memtide.exe -mcp` 标准 stdio MCP 服务（`memory_status` / `memory_plan` / `memory_clean`）。
@@ -46,8 +46,8 @@
 ## 快速使用（便携版 / 单文件）
 
 前往 [Releases](https://github.com/txjyt0599-cell/memtide/releases) 下载：
-- **`MemTide-v0.5.0-windows-x64-portable.zip`**：解压即用的完整便携包（内置 `memtide.exe` + `portable.dat`，全部配置与规则保存在程序同目录，零注册表残留）。
-- **`memtide-v0.5.0-windows-x64.exe`**：单文件可执行程序（内嵌图标、高 DPI 清单与 31 种语言包，无需任何外部 DLL；默认将配置保存至 `%APPDATA%\MemTide\`，放入空文件 `portable.dat` 或加 `-portable` 参数即可切换便携模式）。
+- **`MemTide-v0.5.1-windows-x64-portable.zip`**：解压即用的完整便携包（内置 `memtide.exe` + `portable.dat`，全部配置与规则保存在程序同目录，零注册表残留）。
+- **`memtide-v0.5.1-windows-x64.exe`**：单文件可执行程序（内嵌图标、高 DPI 清单与 31 种语言包，无需任何外部 DLL；默认将配置保存至 `%APPDATA%\MemTide\`，放入空文件 `portable.dat` 或加 `-portable` 参数即可切换便携模式）。
 
 > 提示：执行 Windows 内核内存清理、管理员开机自启或自动接管物理网卡 DNS 时，需要管理员权限（可在界面顶栏点击「提权运行」）。
 
