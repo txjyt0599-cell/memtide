@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.5.3 (2026-12-31)
+
+- **GitHub Release 版本更新检测与自动/手动双模自更新**
+  - 新增纯 WinHTTP 原生更新检测与自更新模块（自动适配系统代理，零新增第三方 HTTP 依赖），支持 SemVer 2.0 语义比较并自动跳过草稿与预发布版；公共代理节点触发 GitHub API 403/429 限流时自动回退探测 `/releases/latest` 的 302 重定向头（零 API 额度消耗）。
+  - 偏好抽屉内置 **「启用 GitHub 版本更新检测」开关**（仅首次开窗每 24 小时检查一次，托盘后台零网络唤醒）以及 **「手动选择 / 自动更新」双模式切换**：
+    - `手动选择`（默认）：发现新版本后顶栏与底栏提示，点击直达偏好抽屉顶部卡片，可按需点击「一键下载并替换」、前往发布页或忽略此版。
+    - `自动更新`：发现新版本后自动流式下载 `memtide.exe`，强制校验 `MZ` PE 头与 SHA-256（优先匹配 GitHub API `asset.digest`，回退同版本 `SHA256SUMS.txt`），通过后原地 NTFS 原子替换（失败自动回滚保留旧程序）并优雅释放 DNS 守护、节能节流与托盘后无缝重启（继承管理员权限免 UAC，重启自动清理 `.old`）。
+- **主程序固定命名为 `memtide.exe` + 原生 PE 版本元数据**
+  - 后续发布的单文件主程序统一固定命名为 `memtide.exe`（便携包固定为 `MemTide-windows-x64-portable.zip`），不再在可执行文件名中拼接版本号，覆盖升级时完整保留 `\MemTide_ElevatedAutorun` / `\MemTide_SkipUAC` 计划任务与本地 DNS 守护配置。
+  - `build.rs` 自动按 `Cargo.toml` 版本动态嵌入 Windows 原生 `VERSIONINFO` 资源（`FileVersion` / `ProductVersion` / `OriginalFilename = memtide.exe` / `ProductName = MemTide`），在界面与 EXE 文件属性中清晰标注版本号；若当前程序名带版本号后缀，偏好抽屉自动给出重命名提醒。
+
 ## v0.5.2 (2026-12-31)
 
 - **开机自动提权启动与高权限托盘稳定性加固**

@@ -38,7 +38,7 @@
 ### 5. 现代化原生界面、极致低占用与 Agent / MCP 接口
 - **极简高信噪比 UI 与原创视觉体系**：548×558 原生无边框窗口（暗色 / 亮色 / 跟随系统），采用「顶部场景切换栏 → 居中 240° 矢量内存仪表盘与 60 秒曲线 → 状态胶囊与一键清理 → 底部 5 分类抽屉入口」动线，原创纯代码绘制 `memtide.ico` 潮汐仪表盘图标；所有复杂规则与参数收拢在 5 分类右滑总控抽屉（`策略` / `守护` / `节能` / `Agent` / `偏好`），主页零堆砌；搭配主题化 CPUI 托盘右键浮窗与「液面实时涨落」平滑抗锯齿托盘内存微徽章。
 - **极致后台轻量化**：收至系统托盘时自动销毁窗口与渲染帧缓冲，空闲工作集约 2–4 MiB，点击托盘秒开。
-- **完整系统集成**：支持普通自启、免 UAC 管理员开机自启（`\MemTide_ElevatedAutorun`）、原版风格双击 SkipUAC（`\MemTide_SkipUAC`）、全局热键与 31 种内嵌语言包。
+- **完整系统集成与 GitHub 双模更新**：支持普通自启、免 UAC 管理员开机自启（`\MemTide_ElevatedAutorun`）、原版风格双击 SkipUAC（`\MemTide_SkipUAC`）、全局热键、31 种内嵌语言包，以及可开关的 GitHub Release 更新检测与「手动选择 / 自动更新」双模式自更新（原生 WinHTTP 自动代理 + API 限流 302 兜底 + 强制 SHA-256 校验 + NTFS 原子替换无缝重启）。
 - **回环 HTTP API + MCP stdio 桥**：可选开启 `127.0.0.1:<port>`（默认 `52427`）Bearer Token 鉴权接口（`/v1/status`、`/v1/plan`、`/v1/clean`），并提供 `memtide.exe -mcp` 标准 stdio MCP 服务（`memory_status` / `memory_plan` / `memory_clean`）。
 
 ---
@@ -46,8 +46,8 @@
 ## 快速使用（便携版 / 单文件）
 
 前往 [Releases](https://github.com/txjyt0599-cell/memtide/releases) 下载：
-- **`MemTide-v0.5.2-windows-x64-portable.zip`**：解压即用的完整便携包（内置 `memtide.exe` + `portable.dat`，全部配置与规则保存在程序同目录，零注册表残留）。
-- **`memtide-v0.5.2-windows-x64.exe`**：单文件可执行程序（内嵌图标、高 DPI 清单与 31 种语言包，无需任何外部 DLL；默认将配置保存至 `%APPDATA%\MemTide\`，放入空文件 `portable.dat` 或加 `-portable` 参数即可切换便携模式）。
+- **`MemTide-windows-x64-portable.zip`**：解压即用的完整便携包（内置 `memtide.exe` + `portable.dat`，全部配置与规则保存在程序同目录，零注册表残留）。
+- **`memtide.exe`**：单文件可执行程序（内嵌图标、高 DPI 清单、Windows 原生版本号元数据与 31 种语言包，无需任何外部 DLL；主程序文件名固定不带版本号，升级直接覆盖替换即可保留开机提权与本地 DNS 守护配置；默认将配置保存至 `%APPDATA%\MemTide\`，放入空文件 `portable.dat` 或加 `-portable` 参数即可切换便携模式）。
 
 > 提示：执行 Windows 内核内存清理、管理员开机自启或自动接管物理网卡 DNS 时，需要管理员权限（可在界面顶栏点击「提权运行」）。
 

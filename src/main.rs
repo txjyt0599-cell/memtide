@@ -17,6 +17,7 @@ mod profiles;
 mod sysinfo;
 mod trim;
 mod ui;
+mod update;
 
 use windows_sys::Win32::UI::Shell::{SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT, StrFormatByteSizeEx};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -181,6 +182,8 @@ fn main() {
         cli::Command::Clean { full } => run_clean_cli(full),
         cli::Command::Mcp => agent::run_mcp_stdio(),
         cli::Command::Gui => {
+            // 自更新重启交接：先等待旧版 PID 彻底退出并清理同目录 `.old` / `.update.new` 残留，再获取单实例互斥量
+            update::handle_post_update_startup(&args);
             // 修复 P2 Bug #9：单实例检查必须早于 3 个后台线程启动，避免第二实例抢端口或跑出一拍节流/清理
             if !ui::main_window::acquire_single_instance() {
                 return;
@@ -213,6 +216,8 @@ fn main() {
             guard::shutdown();
             energy::shutdown();
             ui::main_window::release_single_instance();
+            // 若本次退出由自动/一键更新触发，此时所有守护、端口与互斥量均已释放，直接拉起新版 memtide.exe（继承权限免 UAC）
+            update::launch_pending_restart_if_any();
             rc
         }
     };

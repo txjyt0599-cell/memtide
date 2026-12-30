@@ -64,6 +64,18 @@ enum WorkerEvent {
         desc: Option<String>,
         tone: Tone,
     },
+    UpdateCheckFinished {
+        result: Result<crate::update::UpdateCheckOutcome, String>,
+        manual: bool,
+    },
+    UpdateApplyProgress {
+        info: Box<crate::update::ReleaseInfo>,
+        progress: crate::update::UpdateApplyProgress,
+    },
+    UpdateApplyDone {
+        info: Box<crate::update::ReleaseInfo>,
+        result: Result<std::path::PathBuf, String>,
+    },
 }
 
 /// 等待确认或执行的统一场景清理载荷（预览与执行共享同一份场景配置与可选动作级冻结上限）。
@@ -266,6 +278,12 @@ pub struct MemTideApp {
     pending_tray_cmds: Vec<UiCommand>,
     /// 是否尚未刷新计划任务（`-minimized` 启动推迟到首次开窗再查）。
     startup_tasks_loaded: bool,
+    /// 本进程周期内是否已尝试过一次自动更新检查（推迟到首次打开主窗触发，最小化驻留零网络请求）。
+    auto_update_triggered: bool,
+    /// 本进程周期内是否已检查过一次「刚刚完成自动更新」欢迎提示。
+    post_update_toast_checked: bool,
+    /// 若自更新替换落盘时恰好正在执行内存清理，等清理结束再无缝重启。
+    deferred_update_restart: Option<(String, std::path::PathBuf)>,
     /// 是否正在请求完全退出。
     pending_quit: bool,
     /// 待立即应用的主题外观。
@@ -333,6 +351,9 @@ impl MemTideApp {
             tray_menu: None,
             pending_tray_cmds: Vec::new(),
             startup_tasks_loaded: query_tasks || headless,
+            auto_update_triggered: headless,
+            post_update_toast_checked: headless,
+            deferred_update_restart: None,
             pending_quit: false,
             pending_appearance: None,
             pending_toasts: Vec::new(),
@@ -353,6 +374,33 @@ impl MemTideApp {
         if !self.startup_tasks_loaded {
             self.cfg.refresh_startup_tasks();
             self.startup_tasks_loaded = true;
+        }
+        if !self.headless && !self.post_update_toast_checked {
+            self.post_update_toast_checked = true;
+            let just_ver = config::get_string("JustUpdatedToVersion", "");
+            if !just_ver.trim().is_empty() {
+                config::set_string("JustUpdatedToVersion", "");
+                if crate::update::normalize_version(&just_ver)
+                    .eq_ignore_ascii_case(policy::VERSION)
+                {
+                    self.pending_toasts.push((
+                        format!("已更新至 MemTide v{}", policy::VERSION),
+                        Some(
+                            "memtide.exe 已通过 SHA-256 校验并原地替换，开机提权与本地 DNS 守护配置完整保留。"
+                                .to_string(),
+                        ),
+                        Tone::Success,
+                    ));
+                }
+            }
+        }
+        if !self.headless && !self.auto_update_triggered {
+            self.auto_update_triggered = true;
+            let last_unix = config::get_i64("LastUpdateCheckUnix", 0);
+            let now = crate::proc_util::unix_secs();
+            if crate::update::should_auto_check(self.cfg.check_updates_enable, last_unix, now) {
+                self.spawn_update_check(false);
+            }
         }
         self.telemetry_gate.set_visible(true);
         if app.windows().contains(&Window::MAIN) {
@@ -538,6 +586,9 @@ impl MemTideApp {
                     if self.main_window_open {
                         self.pending_toasts.push((headline, detail, tone));
                     }
+                    if let Some((ver, exe_path)) = self.deferred_update_restart.take() {
+                        self.begin_update_restart(ver, exe_path);
+                    }
                 }
                 WorkerEvent::GuardPickTick(sec) => {
                     self.cfg.guard.picker_countdown = Some(sec);
@@ -583,8 +634,203 @@ impl MemTideApp {
                     self.snap.guard = guard_snap;
                     self.pending_toasts.push((title, desc, tone));
                 }
+                WorkerEvent::UpdateCheckFinished { result, manual } => {
+                    let now = crate::proc_util::unix_secs();
+                    match result {
+                        Ok(crate::update::UpdateCheckOutcome::UpToDate {
+                            latest_version, ..
+                        }) => {
+                            config::set_i64("LastUpdateCheckUnix", now);
+                            self.cfg.update_state = crate::update::UpdateCheckState::UpToDate {
+                                checked_at_unix: now,
+                                latest_version: latest_version.clone(),
+                            };
+                            if manual && self.main_window_open {
+                                self.pending_toasts.push((
+                                    "当前已是最新版本".to_string(),
+                                    Some(format!(
+                                        "当前 v{} · GitHub 最新 v{latest_version}",
+                                        policy::VERSION
+                                    )),
+                                    Tone::Success,
+                                ));
+                            }
+                        }
+                        Ok(crate::update::UpdateCheckOutcome::UpdateAvailable(info)) => {
+                            let info = *info;
+                            config::set_i64("LastUpdateCheckUnix", now);
+                            if manual
+                                && crate::update::normalize_version(&self.cfg.ignored_update_version)
+                                    .eq_ignore_ascii_case(&info.version)
+                            {
+                                self.cfg.ignored_update_version.clear();
+                                config::set_string("IgnoredUpdateVersion", "");
+                            }
+                            let ignored = !manual
+                                && crate::update::normalize_version(&self.cfg.ignored_update_version)
+                                    .eq_ignore_ascii_case(&info.version);
+                            self.cfg.update_state =
+                                crate::update::UpdateCheckState::UpdateAvailable {
+                                    checked_at_unix: now,
+                                    info: info.clone(),
+                                };
+                            let should_auto_apply = self.cfg.update_mode
+                                == crate::update::UpdateMode::Auto
+                                && (manual || self.cfg.check_updates_enable)
+                                && !ignored
+                                && info.exe_download_url.is_some();
+                            if should_auto_apply {
+                                if self.main_window_open {
+                                    self.pending_toasts.push((
+                                        format!("发现新版本 v{}，正在自动下载并校验…", info.version),
+                                        Some(
+                                            "校验 SHA-256 通过后将原子替换 memtide.exe 并自动重启。"
+                                                .to_string(),
+                                        ),
+                                        Tone::Accent,
+                                    ));
+                                }
+                                self.spawn_update_install(info);
+                            } else if self.main_window_open && (manual || !ignored) {
+                                self.pending_toasts.push((
+                                    format!("发现新版本 MemTide v{}", info.version),
+                                    Some(
+                                        "点击顶栏「新版本」或在偏好抽屉一键下载并替换 memtide.exe。"
+                                            .to_string(),
+                                    ),
+                                    Tone::Accent,
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            let prev_release = self.cfg.update_state.installable_release().cloned();
+                            self.cfg.update_state = crate::update::UpdateCheckState::Failed {
+                                checked_at_unix: now,
+                                error: err.clone(),
+                                last_release: prev_release,
+                            };
+                            if manual && self.main_window_open {
+                                self.pending_toasts.push((
+                                    "检查 GitHub 更新失败".to_string(),
+                                    Some(err),
+                                    Tone::Warning,
+                                ));
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::UpdateApplyProgress { info, progress } => {
+                    let info = *info;
+                    self.cfg.update_state = match progress {
+                        crate::update::UpdateApplyProgress::Downloading {
+                            downloaded_bytes,
+                            total_bytes,
+                        } => crate::update::UpdateCheckState::Downloading {
+                            info,
+                            downloaded_bytes,
+                            total_bytes,
+                        },
+                        crate::update::UpdateApplyProgress::Verifying => {
+                            crate::update::UpdateCheckState::Verifying { info }
+                        }
+                        crate::update::UpdateApplyProgress::Applying => {
+                            crate::update::UpdateCheckState::Applying { info }
+                        }
+                    };
+                }
+                WorkerEvent::UpdateApplyDone { info, result } => {
+                    let info = *info;
+                    let now = crate::proc_util::unix_secs();
+                    match result {
+                        Ok(exe_path) => {
+                            if self.cleaning {
+                                self.deferred_update_restart = Some((info.version, exe_path));
+                            } else {
+                                self.begin_update_restart(info.version, exe_path);
+                            }
+                        }
+                        Err(err) => {
+                            self.cfg.update_state = crate::update::UpdateCheckState::Failed {
+                                checked_at_unix: now,
+                                error: err.clone(),
+                                last_release: Some(info),
+                            };
+                            if self.main_window_open {
+                                self.pending_toasts.push((
+                                    "自动下载替换未完成".to_string(),
+                                    Some(err),
+                                    Tone::Warning,
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+
+    fn spawn_update_check(&mut self, manual: bool) {
+        if self.cfg.update_state.is_busy() || self.headless {
+            return;
+        }
+        self.cfg.update_state = crate::update::UpdateCheckState::Checking;
+        let tx = self.worker_tx.clone();
+        let waker = self.waker.clone();
+        let _ = std::thread::Builder::new()
+            .name("github-update-check".to_string())
+            .spawn(move || {
+                let result = crate::update::check_for_updates();
+                let _ = tx.send(WorkerEvent::UpdateCheckFinished { result, manual });
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            });
+    }
+
+    fn spawn_update_install(&mut self, info: crate::update::ReleaseInfo) {
+        if self.cfg.update_state.is_updating() || self.headless {
+            return;
+        }
+        self.cfg.update_state = crate::update::UpdateCheckState::Downloading {
+            info: info.clone(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+        };
+        let tx = self.worker_tx.clone();
+        let waker = self.waker.clone();
+        let _ = std::thread::Builder::new()
+            .name("github-update-apply".to_string())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                let waker_prog = waker.clone();
+                let info_prog = info.clone();
+                let result = crate::update::download_and_apply_update(&info, move |progress| {
+                    let _ = tx_prog.send(WorkerEvent::UpdateApplyProgress {
+                        info: Box::new(info_prog.clone()),
+                        progress,
+                    });
+                    if let Some(ref w) = waker_prog {
+                        w.wake();
+                    }
+                });
+                let _ = tx.send(WorkerEvent::UpdateApplyDone {
+                    info: Box::new(info),
+                    result,
+                });
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            });
+    }
+
+    fn begin_update_restart(&mut self, version: String, exe_path: std::path::PathBuf) {
+        let _ = self.cfg.persist_profiles();
+        config::set_string("JustUpdatedToVersion", &version);
+        crate::update::schedule_pending_restart(crate::update::PendingRestart {
+            exe_path,
+            start_minimized: !self.main_window_open,
+        });
+        self.pending_quit = true;
     }
 
     fn spawn_guard_window_pick(&mut self) {
@@ -690,6 +936,35 @@ impl MemTideApp {
                 {
                     self.pending_quit = true;
                     ui.quit();
+                }
+
+                if self.cfg.update_state.is_updating() {
+                    if ui
+                        .button("更新中…")
+                        .outline()
+                        .small()
+                        .tooltip("正在下载校验新版 memtide.exe，点击查看实时进度")
+                        .clicked()
+                    {
+                        self.open_hub(DrawerKind::Prefs);
+                    }
+                } else if self.cfg.check_updates_enable
+                    && let Some(info) = self
+                        .cfg
+                        .update_state
+                        .visible_update(&self.cfg.ignored_update_version)
+                        .cloned()
+                    && ui
+                        .button(format!("新 v{}", info.version))
+                        .outline()
+                        .small()
+                        .tooltip(format!(
+                            "GitHub 发现新版本 {}，点击查看更新说明或一键替换",
+                            info.title
+                        ))
+                        .clicked()
+                {
+                    self.open_hub(DrawerKind::Prefs);
                 }
 
                 ui.spacer();
@@ -1149,13 +1424,25 @@ impl MemTideApp {
                 ) {
                     self.open_hub(DrawerKind::Agent);
                 }
+                let (prefs_sub, prefs_dot, prefs_active) = if self.cfg.update_state.is_updating() {
+                    ("更新中…".to_string(), t.accent, true)
+                } else if self.cfg.check_updates_enable
+                    && let Some(info) = self
+                        .cfg
+                        .update_state
+                        .visible_update(&self.cfg.ignored_update_version)
+                {
+                    (format!("新 v{}", info.version), t.accent, true)
+                } else {
+                    ("热键/自启".to_string(), t.muted_foreground, false)
+                };
                 if dock_trigger(
                     ui,
                     IconName::Settings,
                     "偏好",
-                    "热键/自启",
-                    t.muted_foreground,
-                    false,
+                    &prefs_sub,
+                    prefs_dot,
+                    prefs_active,
                 ) {
                     self.open_hub(DrawerKind::Prefs);
                 }
@@ -1751,6 +2038,17 @@ impl App for MemTideApp {
                                 .description(e)
                                 .tone(Tone::Danger);
                         }
+                    }
+                }
+                DrawerAction::CheckUpdatesNow => {
+                    self.spawn_update_check(true);
+                }
+                DrawerAction::InstallUpdateNow(info) => {
+                    self.spawn_update_install(*info);
+                }
+                DrawerAction::OpenReleaseUrl(url) => {
+                    if let Err(e) = main_window::open_release_url(&url) {
+                        let _ = ui.toast("打开链接失败").description(e).tone(Tone::Danger);
                     }
                 }
                 DrawerAction::Toast { title, desc, tone } => {
@@ -2590,9 +2888,41 @@ mod tests {
         assert!(!err.is_empty());
         assert_eq!(app.cfg.profile_save_error.as_deref(), Some(err.as_str()));
 
-        // 验证带错误横幅的 Rules 抽屉在离屏下渲染稳定
+        // 验证带错误横幅的 Rules 抽屉与带 GitHub 更新卡片的 Prefs 抽屉在离屏下渲染稳定
         app.open_hub(DrawerKind::Rules);
         ctx.frame(&mut target, &mut app);
+        app.cfg.update_state = crate::update::UpdateCheckState::UpdateAvailable {
+            checked_at_unix: 1_798_660_000,
+            info: crate::update::ReleaseInfo {
+                tag_name: "v0.9.0".into(),
+                version: "0.9.0".into(),
+                title: "MemTide v0.9.0".into(),
+                html_url: "https://github.com/txjyt0599-cell/memtide/releases/tag/v0.9.0".into(),
+                published_date: "2026-12-31".into(),
+                summary: "• 新增 GitHub 更新检测\n• 固定主程序名 memtide.exe".into(),
+                exe_asset_name: Some("memtide.exe".into()),
+                exe_download_url: Some(
+                    "https://github.com/txjyt0599-cell/memtide/releases/download/v0.9.0/memtide.exe"
+                        .into(),
+                ),
+                exe_sha256: None,
+                sha256sums_url: None,
+                zip_download_url: None,
+                via_redirect_fallback: false,
+            },
+        };
+        app.open_hub(DrawerKind::Prefs);
+        ctx.frame(&mut target, &mut app);
+        if let crate::update::UpdateCheckState::UpdateAvailable { info, .. } =
+            app.cfg.update_state.clone()
+        {
+            app.cfg.update_state = crate::update::UpdateCheckState::Downloading {
+                info,
+                downloaded_bytes: 2_400_000,
+                total_bytes: Some(5_800_000),
+            };
+            ctx.frame(&mut target, &mut app);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

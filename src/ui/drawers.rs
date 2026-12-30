@@ -24,7 +24,7 @@ use super::main_window::{
     self, AGENT_PORT_DEFAULT, DrawerKind, ENERGY_BLACKLIST_TEMPLATE, HOTKEY_CLEAN_DEFAULT,
     RULES_TEMPLATE, energy_whitelist_template,
 };
-use super::theme::{UiAppearance, colorref_to_cpui, cpui_to_colorref};
+use super::theme::{UiAppearance, colorref_to_cpui, cpui_to_colorref, draw_slim_meter};
 use super::util::format_bytes;
 
 /// 抽屉中发回给主控层的即时动作（避免在渲染闭包内阻塞或破坏借用）。
@@ -46,6 +46,9 @@ pub enum DrawerAction {
     GuardEmergencyRestoreDns,
     GuardWhitelistBlockedDomain(String),
     GuardResetStats,
+    CheckUpdatesNow,
+    InstallUpdateNow(Box<crate::update::ReleaseInfo>),
+    OpenReleaseUrl(String),
     Toast { title: String, desc: Option<String>, tone: Tone },
 }
 
@@ -100,6 +103,13 @@ pub struct UiSettings {
     pub notification_sound: bool,
     pub log_clean_results: bool,
     pub language: String,
+
+    // ── 版本与 GitHub 更新检测 ──
+    pub check_updates_enable: bool,
+    pub update_mode: crate::update::UpdateMode,
+    pub ignored_update_version: String,
+    pub update_state: crate::update::UpdateCheckState,
+    pub current_exe_name: String,
 
     // ── 全局热键 ──
     pub hotkey_enable: bool,
@@ -208,6 +218,16 @@ impl UiSettings {
             notification_sound: config::get_bool("IsNotificationsSound", true),
             log_clean_results: config::get_bool("LogCleanResults", false),
             language: locale::current_language(),
+
+            check_updates_enable: config::get_bool("CheckUpdatesEnable", true),
+            update_mode: crate::update::UpdateMode::from_config(&config::get_string(
+                "UpdateMode",
+                "manual",
+            )),
+            ignored_update_version: config::get_string("IgnoredUpdateVersion", ""),
+            update_state: crate::update::UpdateCheckState::Idle,
+            current_exe_name: crate::update::current_exe_filename()
+                .unwrap_or_else(|| crate::update::CANONICAL_EXE_NAME.to_string()),
 
             hotkey_enable: config::get_bool("HotkeyCleanEnable", false),
             hotkey_ctrl: (hi & 2) != 0,
@@ -1433,7 +1453,156 @@ fn render_prefs_tab(
 ) {
     let t = ui.theme();
 
-    // 0) 升级迁移提示卡：若检测到旧版 MemReduct 计划任务或 HKCU Run 残留，显式列出目标路径并提供一键迁移/清理
+    // 0a) GitHub 新版本高亮提醒 / 自动下载替换进度卡（点击顶栏徽章直达此处）
+    match cfg.update_state.clone() {
+        crate::update::UpdateCheckState::Downloading {
+            info,
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let frac = total_bytes
+                .filter(|&tot| tot > 0)
+                .map(|tot| (downloaded_bytes as f32 / tot as f32).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let progress_text = match total_bytes {
+                Some(tot) if tot > 0 => format!(
+                    "已下载 {} / {} ({:.0}%)",
+                    format_bytes(downloaded_bytes),
+                    format_bytes(tot),
+                    frac * 100.0
+                ),
+                _ => format!("已下载 {}", format_bytes(downloaded_bytes)),
+            };
+            ui.column()
+                .w_fill()
+                .p(12)
+                .gap(8)
+                .bg(t.accent.alpha(0.12))
+                .border(1, t.accent)
+                .rounded_md()
+                .children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .justify_between()
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(format!("正在下载新版 {}", info.title))
+                                .font_semibold()
+                                .text_sm()
+                                .text_color(t.accent);
+                            ui.text(progress_text).text_sm().mono().muted();
+                        });
+                    draw_slim_meter(ui, frac, t.accent);
+                    ui.text("下载完成后将强制校验 SHA-256 与 PE 文件头，校验通过再原子替换 memtide.exe 并无缝重启。")
+                        .text_sm()
+                        .muted();
+                });
+        }
+        crate::update::UpdateCheckState::Verifying { info } => {
+            ui.column()
+                .w_fill()
+                .p(12)
+                .gap(6)
+                .bg(t.accent.alpha(0.12))
+                .border(1, t.accent)
+                .rounded_md()
+                .children(|ui| {
+                    ui.text(format!("正在校验 {} 的 SHA-256 完整性…", info.title))
+                        .font_semibold()
+                        .text_sm()
+                        .text_color(t.accent);
+                    draw_slim_meter(ui, 1.0, t.accent);
+                });
+        }
+        crate::update::UpdateCheckState::Applying { info } => {
+            ui.column()
+                .w_fill()
+                .p(12)
+                .gap(6)
+                .bg(t.success.alpha(0.12))
+                .border(1, t.success)
+                .rounded_md()
+                .children(|ui| {
+                    ui.text(format!("SHA-256 校验通过，正在原子替换并重启至 v{}…", info.version))
+                        .font_semibold()
+                        .text_sm()
+                        .text_color(t.success);
+                    ui.text("正在优雅释放本地 DNS 守护、节能节流与系统托盘，随后直接拉起新版 memtide.exe。")
+                        .text_sm()
+                        .muted();
+                });
+        }
+        _ => {
+            if let Some(info) = cfg
+                .update_state
+                .visible_update(&cfg.ignored_update_version)
+                .cloned()
+            {
+                ui.column()
+                    .w_fill()
+                    .p(12)
+                    .gap(8)
+                    .bg(t.accent.alpha(0.12))
+                    .border(1, t.accent)
+                    .rounded_md()
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .justify_between()
+                            .items_center()
+                            .gap(8)
+                            .children(|ui| {
+                                ui.text(format!("发现新版本 {}", info.title))
+                                    .font_semibold()
+                                    .text_sm()
+                                    .text_color(t.accent);
+                                if !info.published_date.is_empty() {
+                                    ui.text(&info.published_date).text_sm().mono().muted();
+                                }
+                            });
+                        ui.text(format!(
+                            "当前 v{} → 最新 v{}。支持一键校验 SHA-256 并原地覆盖 memtide.exe，开机提权与本地 DNS 守护无需重新配置。",
+                            policy::VERSION,
+                            info.version
+                        ))
+                        .text_sm()
+                        .muted();
+                        if !info.summary.is_empty() {
+                            ui.text(&info.summary).text_sm();
+                        }
+                        ui.row().w_fill().gap(6).children(|ui| {
+                            if info.exe_download_url.is_some()
+                                && ui
+                                    .button("一键下载并替换")
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                            {
+                                actions.push(DrawerAction::InstallUpdateNow(Box::new(info.clone())));
+                            }
+                            if ui
+                                .button("前往发布页")
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                actions.push(DrawerAction::OpenReleaseUrl(info.html_url.clone()));
+                            }
+                            ui.spacer();
+                            if ui.button("忽略此版").ghost().small().clicked() {
+                                cfg.ignored_update_version = info.version.clone();
+                                config::set_string(
+                                    "IgnoredUpdateVersion",
+                                    &cfg.ignored_update_version,
+                                );
+                            }
+                        });
+                    });
+            }
+        }
+    }
+
+    // 0b) 升级迁移提示卡：若检测到旧版 MemReduct 计划任务或 HKCU Run 残留，显式列出目标路径并提供一键迁移/清理
     if cfg.legacy_startup.has_any() {
         let need_admin = cfg.legacy_startup.needs_elevation() && !elevated;
         ui.column()
@@ -2006,7 +2175,213 @@ fn render_prefs_tab(
 
     ui.separator();
 
-    // 4) 快捷直达：配置目录与日志
+    // 4) 版本信息与 GitHub 更新检测（折叠）
+    ui.collapsible("版本与 GitHub 更新")
+        .default_open(true)
+        .children(|ui| {
+            ui.column().w_fill().gap(8).children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.text(format!("当前版本：MemTide v{}", policy::VERSION))
+                            .text_sm()
+                            .font_medium();
+                        ui.badge(&cfg.current_exe_name).tone(Tone::Neutral);
+                    });
+
+                if crate::update::has_versioned_exe_name(&cfg.current_exe_name) {
+                    ui.text(format!(
+                        "提示：当前程序名（{}）带版本号，建议重命名为 {} 后再开启提权自启与 DNS 守护，避免下次更新因文件名变更导致计划任务失效。",
+                        cfg.current_exe_name,
+                        crate::update::CANONICAL_EXE_NAME
+                    ))
+                    .text_sm()
+                    .text_color(t.warning);
+                } else {
+                    ui.text("主程序名固定为 memtide.exe（版本号内置于程序界面与文件属性），升级直接覆盖替换即可保留自启与守护配置。")
+                        .text_sm()
+                        .muted();
+                }
+
+                if ui
+                    .switch(
+                        &mut cfg.check_updates_enable,
+                        "启用 GitHub 版本更新检测（打开主窗每 24 小时检查一次）",
+                    )
+                    .changed()
+                {
+                    config::set_bool("CheckUpdatesEnable", cfg.check_updates_enable);
+                }
+
+                labelled_row(ui, "新版本更新方式", |ui| {
+                    let prev_mode = cfg.update_mode;
+                    let changed = ui
+                        .segmented(&mut cfg.update_mode)
+                        .small()
+                        .aria_label("新版本更新方式")
+                        .children(|g| {
+                            g.item(crate::update::UpdateMode::Manual, "手动选择");
+                            g.item(crate::update::UpdateMode::Auto, "自动更新");
+                        });
+                    if changed && cfg.update_mode != prev_mode {
+                        config::set_string("UpdateMode", cfg.update_mode.as_config());
+                        // 若已检出未忽略的新版本且刚切换为自动更新，立即开始下载校验替换
+                        if cfg.update_mode == crate::update::UpdateMode::Auto
+                            && cfg.check_updates_enable
+                            && let Some(info) = cfg
+                                .update_state
+                                .visible_update(&cfg.ignored_update_version)
+                                .cloned()
+                            && info.exe_download_url.is_some()
+                        {
+                            actions.push(DrawerAction::InstallUpdateNow(Box::new(info)));
+                        }
+                    }
+                });
+
+                let mode_desc = if !cfg.check_updates_enable {
+                    "已关闭自动检测（零网络请求）；仍可随时点击下方「立即检查更新」手动查询。"
+                } else {
+                    match cfg.update_mode {
+                        crate::update::UpdateMode::Manual => {
+                            "检测到新版本后仅展示提示，由你点击「一键下载并替换」或前往发布页下载。"
+                        }
+                        crate::update::UpdateMode::Auto => {
+                            "检测到新版本后自动后台下载、强制校验 SHA-256、原地原子替换 memtide.exe 并无缝重启。"
+                        }
+                    }
+                };
+                ui.text(mode_desc).text_sm().muted();
+
+                match cfg.update_state.clone() {
+                    crate::update::UpdateCheckState::Idle => {
+                        ui.text(format!("仓库：{}", crate::update::GITHUB_REPO))
+                            .text_sm()
+                            .mono()
+                            .muted();
+                    }
+                    crate::update::UpdateCheckState::Checking => {
+                        ui.text("正在连接 GitHub 检测最新版本…")
+                            .text_sm()
+                            .text_color(t.accent);
+                    }
+                    crate::update::UpdateCheckState::Downloading {
+                        info,
+                        downloaded_bytes,
+                        total_bytes,
+                    } => {
+                        let detail = match total_bytes {
+                            Some(tot) if tot > 0 => format!(
+                                "正在下载 v{}（{} / {}）…",
+                                info.version,
+                                format_bytes(downloaded_bytes),
+                                format_bytes(tot)
+                            ),
+                            _ => format!(
+                                "正在下载 v{}（{}）…",
+                                info.version,
+                                format_bytes(downloaded_bytes)
+                            ),
+                        };
+                        ui.text(detail).text_sm().text_color(t.accent);
+                    }
+                    crate::update::UpdateCheckState::Verifying { info } => {
+                        ui.text(format!("正在校验 v{} 的 SHA-256 完整性…", info.version))
+                            .text_sm()
+                            .text_color(t.accent);
+                    }
+                    crate::update::UpdateCheckState::Applying { info } => {
+                        ui.text(format!("正在原子替换至 v{} 并准备重启…", info.version))
+                            .text_sm()
+                            .text_color(t.success);
+                    }
+                    crate::update::UpdateCheckState::UpToDate { latest_version, .. } => {
+                        ui.text(format!("已是最新版本（GitHub 最新 v{latest_version}）"))
+                            .text_sm()
+                            .text_color(t.success);
+                    }
+                    crate::update::UpdateCheckState::UpdateAvailable { info, .. } => {
+                        let ignored = cfg
+                            .update_state
+                            .visible_update(&cfg.ignored_update_version)
+                            .is_none();
+                        ui.row()
+                            .w_fill()
+                            .justify_between()
+                            .items_center()
+                            .gap(8)
+                            .children(|ui| {
+                                ui.text(if ignored {
+                                    format!("存在新版本 v{}（已忽略提醒）", info.version)
+                                } else {
+                                    format!("发现新版本 v{}（可在上方卡片一键替换）", info.version)
+                                })
+                                .text_sm()
+                                .text_color(t.accent);
+                                if ignored && ui.button("恢复提醒").ghost().small().clicked() {
+                                    cfg.ignored_update_version.clear();
+                                    config::set_string("IgnoredUpdateVersion", "");
+                                }
+                            });
+                    }
+                    crate::update::UpdateCheckState::Failed {
+                        error,
+                        last_release,
+                        ..
+                    } => {
+                        ui.text(format!("更新提示：{error}"))
+                            .text_sm()
+                            .text_color(t.warning);
+                        if let Some(info) = last_release
+                            && info.exe_download_url.is_some()
+                            && ui.button(format!("重试下载替换 v{}", info.version)).outline().small().clicked()
+                        {
+                            actions.push(DrawerAction::InstallUpdateNow(Box::new(info)));
+                        }
+                    }
+                }
+
+                ui.row().w_fill().gap(8).children(|ui| {
+                    let busy = cfg.update_state.is_busy();
+                    if ui
+                        .button(if cfg.update_state.is_updating() {
+                            "更新中…"
+                        } else if cfg.update_state.is_checking() {
+                            "检测中…"
+                        } else {
+                            "立即检查更新"
+                        })
+                        .icon(IconName::Refresh)
+                        .outline()
+                        .small()
+                        .loading(busy)
+                        .disabled(busy)
+                        .w_fill()
+                        .clicked()
+                    {
+                        actions.push(DrawerAction::CheckUpdatesNow);
+                    }
+                    if ui
+                        .button("GitHub 发布页")
+                        .outline()
+                        .small()
+                        .w_fill()
+                        .clicked()
+                    {
+                        actions.push(DrawerAction::OpenReleaseUrl(
+                            crate::update::RELEASES_PAGE_URL.to_string(),
+                        ));
+                    }
+                });
+            });
+        });
+
+    ui.separator();
+
+    // 5) 快捷直达：配置目录与日志
     ui.row().w_fill().gap(8).children(|ui| {
         if ui
             .button("打开配置目录")

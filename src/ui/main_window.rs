@@ -364,6 +364,30 @@ pub fn open_log_file() -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// 在默认浏览器中打开受信任的本仓库 GitHub HTTPS 链接。
+pub fn open_release_url(url: &str) -> Result<(), String> {
+    if !crate::update::is_safe_release_url(url) {
+        return Err("已拦截不受信任的外部链接。".to_string());
+    }
+    let op = wide("open");
+    let target = wide(url.trim());
+    // SAFETY: 宽字符串在 ShellExecuteW 调用期间存活。
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (rc as isize) <= 32 {
+        return Err("调用系统浏览器打开链接失败。".to_string());
+    }
+    Ok(())
+}
+
 // ── 托盘宿主线程（隐藏 Win32 窗口）───────────────────────────────────────
 
 static TRAY_HOST_HWND: AtomicUsize = AtomicUsize::new(0);
