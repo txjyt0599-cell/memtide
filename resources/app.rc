@@ -1,0 +1,11 @@
+// MemTide — Windows 资源脚本（原创潮汐应用图标与高 DPI / UTF-8 清单）
+// 仅包含图标与清单；对话框/菜单/字符串表由 Rust UI 代码在运行时构建（资源脚本不重复嵌 STRINGTABLE）。
+// 不 include 任何 SDK 头文件（rc.exe 独立调用时无 SDK include 路径）：直接用数值 ID。
+// LANG_ENGLISH = 0x09、SUBLANG_DEFAULT = 0x01（上游 resource.rc 为 LANGUAGE LANG_ENGLISH, SUBLANG_DEFAULT）。
+// IDI_MAIN = 100（上游 resource.h）；清单 RT_MANIFEST(24) id = 1（上游 resource.rc: `1 RT_MANIFEST "res\manifest.xml"`）
+
+LANGUAGE 9, 1
+
+100 ICON "memtide.ico"
+
+1 24 "app.manifest"
