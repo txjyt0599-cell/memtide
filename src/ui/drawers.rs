@@ -63,6 +63,11 @@ pub struct UiSettings {
     pub profile_load_warning: Option<String>,
     /// 勾选冻结类区域（Modified/Standby）时暂存待确认的掩码位。
     pub pending_freeze_bit: Option<u32>,
+    /// 点击「恢复默认设置」后待二次确认的目标场景；只保存意图，不提前改动任何预设。
+    pub pending_reset_profile: Option<ProfileId>,
+    /// 单测专用落盘路径覆盖：设置后确认恢复只写该临时文件，绝不触碰真实 profiles.json。
+    #[cfg(test)]
+    pub test_profile_save_path: Option<std::path::PathBuf>,
 
     // ── 全局安全阈值（跨场景共享） ──
     pub shared_ratio_threshold: u32,
@@ -166,6 +171,9 @@ impl UiSettings {
             profile_save_error: None,
             profile_load_warning: prof_report.warning,
             pending_freeze_bit: None,
+            pending_reset_profile: None,
+            #[cfg(test)]
+            test_profile_save_path: None,
 
             shared_ratio_threshold: config::get_u32(
                 "SharedRatioThreshold",
@@ -332,6 +340,79 @@ impl UiSettings {
         }
     }
 
+    /// 二次确认后仅恢复当前仍处于编辑态的目标预设。
+    ///
+    /// 先尝试原子落盘；失败时把内存草稿回滚到恢复前，保证界面、磁盘与运行缓存仍是同一份旧配置，
+    /// 并通过 `profile_save_error` 与 Danger Toast 明确报错，绝不静默宣称成功。
+    fn reset_profile_with<F>(
+        &mut self,
+        target: ProfileId,
+        actions: &mut Vec<DrawerAction>,
+        save: F,
+    ) -> bool
+    where
+        F: FnOnce(&ProfileStore) -> Result<(), String>,
+    {
+        // 确认框打开期间场景被切走：过期确认直接作废，绝不串档恢复。
+        if self.store.active != target {
+            return false;
+        }
+        let previous = self.store.get(target).clone();
+        self.store.reset_profile(target);
+        match save(&self.store) {
+            Ok(()) => {
+                self.profile_save_error = None;
+                self.profile_load_warning = None;
+                actions.push(DrawerAction::Toast {
+                    title: format!("已恢复「{}」默认策略", target.label()),
+                    desc: None,
+                    tone: Tone::Neutral,
+                });
+                true
+            }
+            Err(e) => {
+                if let Some(slot) = self.store.get_mut(target) {
+                    *slot = previous;
+                }
+                self.profile_save_error = Some(e.clone());
+                actions.push(DrawerAction::Toast {
+                    title: "恢复默认设置失败".to_string(),
+                    desc: Some(format!("「{}」保持原设置，未写入配置：{e}", target.label())),
+                    tone: Tone::Danger,
+                });
+                false
+            }
+        }
+    }
+
+    /// 确认恢复：复用 `profiles::save_store`（原子写 profiles.json 并同步激活场景兼容键）。
+    pub fn confirm_profile_reset(
+        &mut self,
+        target: ProfileId,
+        actions: &mut Vec<DrawerAction>,
+    ) -> bool {
+        #[cfg(test)]
+        if let Some(path) = self.test_profile_save_path.clone() {
+            return self.reset_profile_with(target, actions, |store| {
+                profiles::save_store_to_path(&path, store)
+            });
+        }
+        self.reset_profile_with(target, actions, |store| profiles::save_store(store))
+    }
+
+    /// 沙箱单测入口：只允许写入调用方给出的临时路径，绝不触碰真实配置。
+    #[cfg(test)]
+    pub fn confirm_profile_reset_to_path(
+        &mut self,
+        target: ProfileId,
+        path: &std::path::Path,
+        actions: &mut Vec<DrawerAction>,
+    ) -> bool {
+        self.reset_profile_with(target, actions, |store| {
+            profiles::save_store_to_path(path, store)
+        })
+    }
+
     fn persist_or_toast(&mut self, actions: &mut Vec<DrawerAction>) -> bool {
         match self.persist_profiles() {
             Ok(()) => true,
@@ -358,6 +439,8 @@ pub const HUB_SHEET_KEY: &str = "control_hub_sheet";
 pub const PLAN_DRAWER_KEY: &str = "plan_preview_drawer";
 /// 冻结类区域确认对话框 key。
 pub const FREEZE_CONFIRM_KEY: &str = "freeze_region_confirm";
+/// 当前预设恢复默认设置的二次确认对话框 key。
+pub const RESET_CONFIRM_KEY: &str = "profile_reset_confirm";
 
 /// 渲染统一右滑控制抽屉（5 分类收敛于一处，零主页杂乱）。
 pub fn render_control_hub_sheet(
@@ -367,6 +450,14 @@ pub fn render_control_hub_sheet(
     snap: &StatusSnapshot,
     actions: &mut Vec<DrawerAction>,
 ) {
+    // 抽屉已被外部关闭（Esc / 托盘收起等）：作废尚未确认的恢复意图，下次打开抽屉时绝不闪现旧确认框。
+    if !ui.is_dialog_open(HUB_SHEET_KEY)
+        && (cfg.pending_reset_profile.take().is_some() || ui.is_dialog_open(RESET_CONFIRM_KEY))
+    {
+        cfg.pending_reset_profile = None;
+        ui.close_dialog(RESET_CONFIRM_KEY);
+    }
+
     let (title, subtitle) = match *active_tab {
         DrawerKind::Rules => (
             "清理策略与规则",
@@ -418,6 +509,9 @@ pub fn render_control_hub_sheet(
                     .tooltip("收起抽屉 (Esc)")
                     .clicked()
                 {
+                    // 关闭抽屉即取消未确认的恢复请求，绝不把旧确认带到下一次打开。
+                    cfg.pending_reset_profile = None;
+                    ui.close_dialog(RESET_CONFIRM_KEY);
                     ui.close_dialog(HUB_SHEET_KEY);
                 }
             });
@@ -465,6 +559,40 @@ pub fn render_control_hub_sheet(
             cfg.pending_freeze_bit = None;
         }
     }
+
+    // 恢复当前预设默认设置的二次确认：目标场景在打开确认框时锁定，切换场景/分类或关闭抽屉即作废。
+    if let Some(target) = cfg.pending_reset_profile {
+        if *active_tab != DrawerKind::Rules || cfg.store.active != target {
+            cfg.pending_reset_profile = None;
+            ui.close_dialog(RESET_CONFIRM_KEY);
+        } else {
+            let confirmed = ui
+                .alert_dialog(RESET_CONFIRM_KEY, reset_confirm_title(target))
+                .description(reset_confirm_description(target))
+                .cancel("取消")
+                .confirm("恢复默认设置")
+                .danger()
+                .confirmed();
+            if confirmed {
+                cfg.pending_reset_profile = None;
+                // 仅恢复仍处于编辑态的目标；落盘失败时由 helper 回滚并提示，不改变其他场景。
+                cfg.confirm_profile_reset(target, actions);
+            } else if ui.dialog_dismissed(RESET_CONFIRM_KEY) {
+                cfg.pending_reset_profile = None;
+            }
+        }
+    }
+}
+
+fn reset_confirm_title(target: ProfileId) -> String {
+    format!("恢复「{}」的默认设置？", target.label())
+}
+
+fn reset_confirm_description(target: ProfileId) -> String {
+    format!(
+        "仅将当前正在编辑的「{}」预设还原为内置默认值，其他预设、当前活跃选择与全局偏好均不会改变；该预设已保存的自定义设置将被覆盖。",
+        target.label()
+    )
 }
 
 fn candidate_action_label(
@@ -737,21 +865,16 @@ fn render_rules_tab(
                     .font_semibold()
                     .text_sm();
                 if ui
-                    .button("恢复本场景默认")
+                    .button("恢复默认设置")
                     .icon(IconName::Refresh)
                     .ghost()
                     .small()
                     .clicked()
                 {
+                    // 只登记待确认目标并弹出确认框；真正恢复必须等用户二次确认。
                     let cur = cfg.store.active;
-                    cfg.store.reset_profile(cur);
-                    if cfg.persist_or_toast(actions) {
-                        actions.push(DrawerAction::Toast {
-                            title: format!("已恢复「{}」默认策略", cur.label()),
-                            desc: None,
-                            tone: Tone::Neutral,
-                        });
-                    }
+                    cfg.pending_reset_profile = Some(cur);
+                    ui.open_dialog(RESET_CONFIRM_KEY);
                 }
             });
             let mut active = cfg.store.active;
@@ -767,6 +890,10 @@ fn render_rules_tab(
                 })
             {
                 cfg.store.active = active;
+                // 切换场景即放弃未确认的恢复请求，旧场景的确认绝不落到新场景。
+                if cfg.pending_reset_profile.take().is_some() {
+                    ui.close_dialog(RESET_CONFIRM_KEY);
+                }
                 let _ = cfg.persist_or_toast(actions);
                 main_window::post_tray_refresh();
             }
@@ -914,7 +1041,7 @@ fn render_rules_tab(
                     dirty = true;
                 }
                 if p.allow_ai_weight_trim {
-                    ui.text("警告：关闭权重常驻保护后，llama.cpp / Ollama / KoboldCpp / SD.cpp 等空闲时可能被移出物理内存。")
+                    ui.text("警告：关闭权重常驻保护后，Brilliance / Strata / llama.cpp 等空闲时可能被移出物理内存。")
                         .text_sm()
                         .text_color(t.danger);
                 }
@@ -1157,16 +1284,16 @@ fn render_rules_tab(
     ui.collapsible(format!("内建规则库速览（防护 {prot_n} 项 · AI 引擎 {ai_n} 项）"))
         .children(|ui| {
             ui.column().w_fill().gap(8).children(|ui| {
-                ui.text("主流 AI 推理保护（含 mmap 权重免踢出）：")
+                ui.text("本机 & 主流 AI 推理保护（含 mmap 权重免踢出）：")
                     .text_sm()
                     .font_medium();
-                ui.text("llama.cpp / llama-swap / ik_llama · Ollama · ComfyUI · GPT-SoVITS · Whisper.cpp / faster-whisper · LM Studio · KoboldCpp · SD.cpp · Jan · GPT4All · LocalAI · vLLM / SGLang / TabbyAPI / ExLlama / Forge / Fooocus / SwarmUI / InvokeAI")
+                ui.text("Brilliance (radiance / rad-sidecar / rad-drafter) · Strata / PolyStrata · KVMem (llama-kvmem) · llama.cpp / llama-swap / ik_llama · Ollama · ComfyUI · GPT-SoVITS · MaidWhisper / Whisper.cpp · LM Studio · KoboldCpp · SD.cpp · vLLM / SGLang / TabbyAPI / Forge / Fooocus / SwarmUI / InvokeAI")
                     .text_sm()
                     .muted();
                 ui.text("公开防误杀规则（参考 WinMemoryCleaner / SmartTrim / ReduceMemory / EnergyStarX）：")
                     .text_sm()
                     .font_medium();
-                ui.text("反作弊内核 (SGuard / ACE / HoYo / EAC / BattlEye / Vanguard / GameGuard / Nexon) · 虚拟化与 WSL (vmmem / VMware / Hyper-V / Docker) · 实时音视频与串流 (OBS / Sunshine / Parsec / DAW) · 网络代理与隧道 (Mihomo / Clash / sing-box / WireGuard) · Magpie / 中文输入法 / 本地数据库")
+                ui.text("反作弊内核 (SGuard / ACE / HoYo / EAC / BattlEye / Vanguard / GameGuard / Nexon) · 虚拟化与 WSL (vmmem / VMware / Hyper-V / Docker) · 实时音视频与串流 (OBS / Sunshine / Parsec / DAW) · 网络代理与隧道 (Mihomo / Clash / sing-box / WireGuard) · DSH / AGY / Magpie / 中文输入法 / 本地数据库")
                     .text_sm()
                     .muted();
             });
@@ -2455,4 +2582,556 @@ fn task_status_badge(ui: &mut Ui<'_>, status: &autostart::TaskStatus) {
         autostart::TaskStatus::QueryError(_) => Tone::Danger,
     };
     ui.badge(status.badge_label()).tone(tone);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profiles::CleanProfile;
+    use cpui::{App, Context, Key, Offscreen};
+
+    fn customized_store(active: ProfileId) -> ProfileStore {
+        let mut store = ProfileStore::default();
+        store.active = active;
+        for id in ProfileId::ALL {
+            let p = store.get_mut(id).unwrap();
+            p.kernel_mask = 0;
+            p.idle_trim_enable = false;
+            p.trim_allow_private = true;
+            p.cooperative_release_enable = false;
+            p.cooperative_unload_models = true;
+            p.allow_ai_weight_trim = true;
+            p.ai_protect_enable = false;
+            p.ai_busy_blocks_auto = true;
+            p.respect_bounce_cooldown = false;
+            p.auto_threshold_enable = true;
+            p.auto_threshold_percent = 97;
+            p.auto_interval_enable = true;
+            p.auto_interval_minutes = 7;
+        }
+        store
+    }
+
+    fn temp_bucket(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "memtide_preset_reset_{}_{}_{}",
+            tag,
+            std::process::id(),
+            crate::proc_util::unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    impl UiSettings {
+        fn sandbox_for_tests(store: ProfileStore) -> Self {
+            let guard = super::super::guard_drawer::GuardUiState {
+                popup_cfg: Default::default(),
+                hosts_cfg: Default::default(),
+                hosts_busy: false,
+                picker_countdown: None,
+                dns_port_text: "53".to_string(),
+                http_proxy_port_text: "15380".to_string(),
+                new_popup_name: String::new(),
+                new_popup_exe: String::new(),
+                new_popup_class: String::new(),
+                new_popup_title: String::new(),
+                new_popup_corner_only: true,
+                new_popup_action: Default::default(),
+                import_popup_path: String::new(),
+                new_source_name: String::new(),
+                new_source_location: String::new(),
+                new_domain_rule: String::new(),
+            };
+            Self {
+                store,
+                profile_save_error: None,
+                profile_load_warning: None,
+                pending_freeze_bit: None,
+                pending_reset_profile: None,
+                test_profile_save_path: None,
+                shared_ratio_threshold: policy::DEFAULT_SHARED_RATIO_THRESHOLD,
+                max_safe_private_ws_mb: policy::DEFAULT_MAX_SAFE_PRIVATE_WS_MB,
+                idle_seconds: policy::DEFAULT_IDLE_SECONDS,
+                cpu_busy_percent: policy::DEFAULT_CPU_BUSY_PERCENT,
+                min_trim_ws_mb: policy::DEFAULT_MIN_TRIM_WORKING_SET_MB,
+                comfy_ui_url: policy::DEFAULT_COMFY_UI_URL.to_string(),
+                energy_enable: false,
+                energy_plugged_in: false,
+                energy_paused: false,
+                guard,
+                agent_enable: false,
+                agent_port_text: AGENT_PORT_DEFAULT.to_string(),
+                agent_port_invalid: false,
+                agent_allow_deep: false,
+                agent_cooldown_sec: 10,
+                appearance: UiAppearance::Dark,
+                always_on_top: false,
+                load_on_startup: false,
+                elevated_autorun: false,
+                elevated_autorun_status: autostart::TaskStatus::Disabled,
+                skip_uac: false,
+                skip_uac_status: autostart::TaskStatus::Disabled,
+                legacy_startup: autostart::LegacyStartupReport::default(),
+                start_minimized: false,
+                confirm_before_clean: true,
+                balloon_results: true,
+                notification_sound: true,
+                log_clean_results: false,
+                language: "zh-CN".to_string(),
+                check_updates_enable: false,
+                update_mode: crate::update::UpdateMode::Manual,
+                ignored_update_version: String::new(),
+                update_state: crate::update::UpdateCheckState::Idle,
+                current_exe_name: "memtide.exe".to_string(),
+                hotkey_enable: false,
+                hotkey_ctrl: false,
+                hotkey_alt: false,
+                hotkey_shift: false,
+                hotkey_vk: 0x70,
+                tray_transparency: false,
+                tray_border: false,
+                tray_round_corners: true,
+                tray_change_bg: true,
+                tray_antialias: true,
+                tray_warn_level: 80,
+                tray_danger_level: 90,
+                tray_action_dc: 0,
+                tray_action_mc: 1,
+                tray_font_face: "Segoe UI".to_string(),
+                tray_font_size: 10,
+                tray_color_text: colorref_to_cpui(TRAY_COLOR_TEXT),
+                tray_color_bg: colorref_to_cpui(TRAY_COLOR_BG),
+                tray_color_warning: colorref_to_cpui(TRAY_COLOR_WARNING),
+                tray_color_danger: colorref_to_cpui(TRAY_COLOR_DANGER),
+            }
+        }
+    }
+
+    struct ResetHarness {
+        cfg: UiSettings,
+        snap: StatusSnapshot,
+        active_tab: DrawerKind,
+        actions: Vec<DrawerAction>,
+        open_once: bool,
+        force_close_hub: bool,
+        force_open_hub: bool,
+        reset_dialog_open: bool,
+    }
+
+    impl ResetHarness {
+        fn new(cfg: UiSettings) -> Self {
+            Self {
+                cfg,
+                snap: StatusSnapshot::default(),
+                active_tab: DrawerKind::Rules,
+                actions: Vec::new(),
+                open_once: true,
+                force_close_hub: false,
+                force_open_hub: false,
+                reset_dialog_open: false,
+            }
+        }
+    }
+
+    impl App for ResetHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if self.open_once {
+                self.open_once = false;
+                ui.open_dialog(HUB_SHEET_KEY);
+            }
+            if self.force_close_hub {
+                self.force_close_hub = false;
+                ui.close_dialog(HUB_SHEET_KEY);
+            }
+            if self.force_open_hub {
+                self.force_open_hub = false;
+                ui.open_dialog(HUB_SHEET_KEY);
+            }
+            render_control_hub_sheet(
+                ui,
+                &mut self.active_tab,
+                &mut self.cfg,
+                &self.snap,
+                &mut self.actions,
+            );
+            self.reset_dialog_open = ui.is_dialog_open(RESET_CONFIRM_KEY);
+        }
+    }
+
+    fn write_bmp(path: &std::path::Path, w: u32, h: u32, pixels: &[u32]) {
+        let row_bytes = w * 4;
+        let img_bytes = row_bytes * h;
+        let file_size = 54 + img_bytes;
+        let mut buf = Vec::with_capacity(file_size as usize);
+        buf.extend_from_slice(b"BM");
+        buf.extend_from_slice(&file_size.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&54u32.to_le_bytes());
+        buf.extend_from_slice(&40u32.to_le_bytes());
+        buf.extend_from_slice(&(w as i32).to_le_bytes());
+        // 负高度 = top-down DIB，直接按行写入 0xAARRGGBB（小端即 B,G,R,A）
+        buf.extend_from_slice(&(-(h as i32)).to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&32u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&img_bytes.to_le_bytes());
+        buf.extend_from_slice(&2835i32.to_le_bytes());
+        buf.extend_from_slice(&2835i32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        for &px in pixels {
+            buf.extend_from_slice(&px.to_le_bytes());
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    fn dump_preset_shot(target: &Offscreen, name: &str) {
+        if let Some(dir) = std::env::var_os("MEMTIDE_DUMP_SHOTS") {
+            let s = target.snapshot();
+            write_bmp(&std::path::PathBuf::from(dir).join(name), s.width, s.height, &s.pixels);
+        }
+    }
+
+    #[test]
+    fn preset_reset_confirm_commits_only_active_target_and_is_repeatable() {
+        let dir = temp_bucket("commit");
+        let path = dir.join("profiles.json");
+        let mut cfg = UiSettings::sandbox_for_tests(customized_store(ProfileId::AiWork));
+        let original = cfg.store.clone();
+        let mut actions = Vec::new();
+
+        assert!(cfg.confirm_profile_reset_to_path(ProfileId::AiWork, &path, &mut actions));
+        assert_eq!(cfg.store.get(ProfileId::AiWork), &CleanProfile::default_for(ProfileId::AiWork));
+        assert_eq!(cfg.store.active, ProfileId::AiWork, "恢复默认不得改变活跃选择");
+        for other in ProfileId::ALL.into_iter().filter(|id| *id != ProfileId::AiWork) {
+            assert_eq!(cfg.store.get(other), original.get(other), "不得改动其他预设 {other:?}");
+        }
+        let disk = profiles::load_store_from_path(&path, None);
+        assert!(disk.warning.is_none());
+        assert_eq!(disk.store, cfg.store, "落盘内容必须与内存一致");
+        assert!(cfg.profile_save_error.is_none());
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            DrawerAction::Toast { title, desc, tone } => {
+                assert!(title.contains("AI 工作"), "title={title}");
+                assert!(desc.is_none());
+                assert!(matches!(tone, Tone::Neutral));
+            }
+            _ => panic!("expected success toast"),
+        }
+
+        // 重复恢复：再次确认仍成功、结果幂等、落盘仍一致。
+        let after_first = cfg.store.clone();
+        actions.clear();
+        assert!(cfg.confirm_profile_reset_to_path(ProfileId::AiWork, &path, &mut actions));
+        assert_eq!(cfg.store, after_first);
+        assert_eq!(profiles::load_store_from_path(&path, None).store, cfg.store);
+        assert!(cfg.profile_save_error.is_none());
+        assert_eq!(actions.len(), 1);
+
+        // 目标已不是当前编辑场景：过期确认必须无效，不写盘、不发提示。
+        let snapshot = cfg.store.clone();
+        let bytes_before = std::fs::read(&path).unwrap();
+        actions.clear();
+        assert!(!cfg.confirm_profile_reset_to_path(ProfileId::Gaming, &path, &mut actions));
+        assert_eq!(cfg.store, snapshot);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+        assert!(actions.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preset_reset_rolls_back_and_reports_when_atomic_save_fails_then_retry_succeeds() {
+        let dir = temp_bucket("rollback");
+        let blocked = dir.join("profiles.json");
+        // 目标位置被目录占用 → 原子 rename 必然失败（不依赖权限，也不触碰真实配置目录）。
+        std::fs::create_dir_all(&blocked).unwrap();
+        let mut cfg = UiSettings::sandbox_for_tests(customized_store(ProfileId::Extreme));
+        let before = cfg.store.clone();
+        let mut actions = Vec::new();
+
+        assert!(!cfg.confirm_profile_reset_to_path(ProfileId::Extreme, &blocked, &mut actions));
+        assert_eq!(cfg.store, before, "落盘失败必须把目标预设完整回滚，内存与磁盘保持一致");
+        assert_eq!(cfg.store.active, ProfileId::Extreme);
+        let err = cfg.profile_save_error.clone().expect("必须暴露落盘错误");
+        assert!(err.contains("失败") || err.contains("原子替换"), "err={err}");
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            DrawerAction::Toast { title, desc, tone } => {
+                assert!(title.contains("失败"), "title={title}");
+                let d = desc.as_deref().unwrap_or_default();
+                assert!(d.contains("极限回收") && d.contains("保持原设置"), "desc={d}");
+                assert!(matches!(tone, Tone::Danger));
+            }
+            _ => panic!("expected danger toast"),
+        }
+        let leftover_tmp = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_tmp, 0, "失败后不得遗留 .tmp");
+        assert!(blocked.is_dir(), "阻塞目录不得被改写为文件");
+
+        // 解除阻塞后重试：同一目标恢复成功、错误清除、落盘与内存一致。
+        std::fs::remove_dir_all(&blocked).unwrap();
+        actions.clear();
+        assert!(cfg.confirm_profile_reset_to_path(ProfileId::Extreme, &blocked, &mut actions));
+        assert!(cfg.profile_save_error.is_none());
+        assert_eq!(cfg.store.get(ProfileId::Extreme), &CleanProfile::default_for(ProfileId::Extreme));
+        assert_eq!(cfg.store.active, ProfileId::Extreme);
+        for other in ProfileId::ALL.into_iter().filter(|id| *id != ProfileId::Extreme) {
+            assert_eq!(cfg.store.get(other), before.get(other));
+        }
+        assert_eq!(profiles::load_store_from_path(&blocked, None).store, cfg.store);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn reset_ctx_and_target() -> (Context, Offscreen) {
+        let mut fonts = cpui::FontSet::default();
+        fonts.ui = vec![
+            cpui::FontSpec::Name("Segoe UI".into()),
+            cpui::FontSpec::Name("Microsoft YaHei UI".into()),
+        ];
+        fonts.mono = vec![
+            cpui::FontSpec::Name("Cascadia Mono".into()),
+            cpui::FontSpec::Name("Consolas".into()),
+        ];
+        let target = Offscreen::with_fonts(548.0, 558.0, 1.0, &fonts).expect("offscreen");
+        let dark = cpui::Theme { motion: 0.0, ..crate::ui::theme::dark_theme() };
+        let mut ctx = Context::new(dark);
+        ctx.set_themes(crate::ui::theme::light_theme(), crate::ui::theme::dark_theme());
+        ctx.set_appearance(cpui::Appearance::Dark);
+        ctx.set_locale(cpui::Locale::zh_cn());
+        (ctx, target)
+    }
+
+    fn settle(ctx: &mut Context, target: &mut Offscreen, h: &mut ResetHarness, frames: usize) {
+        for _ in 0..frames {
+            ctx.frame(target, h);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn click_at(ctx: &mut Context, target: &mut Offscreen, h: &mut ResetHarness, x: f32, y: f32) {
+        ctx.input.pointer = Some((x, y));
+        ctx.input.down = true;
+        ctx.input.pressed = true;
+        ctx.frame(target, h);
+        ctx.input.pressed = false;
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(target, h);
+        ctx.input.released = false;
+    }
+
+    fn press_key(ctx: &mut Context, target: &mut Offscreen, h: &mut ResetHarness, key: Key) {
+        ctx.input.push_key(key);
+        ctx.frame(target, h);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    #[test]
+    fn preset_reset_all_four_builtin_profiles_restore_their_own_defaults() {
+        let dir = temp_bucket("all_profiles");
+        let path = dir.join("profiles.json");
+        for target in ProfileId::ALL {
+            let mut cfg = UiSettings::sandbox_for_tests(customized_store(target));
+            let before = cfg.store.clone();
+            let mut actions = Vec::new();
+            assert!(
+                cfg.confirm_profile_reset_to_path(target, &path, &mut actions),
+                "恢复 {target:?} 应成功"
+            );
+            assert_eq!(cfg.store.active, target, "恢复不得改变活跃选择");
+            assert_eq!(
+                cfg.store.get(target),
+                &CleanProfile::default_for(target),
+                "目标必须命中自身内置默认"
+            );
+            assert_eq!(cfg.store.get(target).id, target);
+            for other in ProfileId::ALL.into_iter().filter(|id| *id != target) {
+                assert_eq!(
+                    cfg.store.get(other),
+                    before.get(other),
+                    "恢复 {target:?} 不得串改 {other:?}"
+                );
+            }
+            let disk = profiles::load_store_from_path(&path, None);
+            assert!(disk.warning.is_none());
+            assert_eq!(disk.store, cfg.store, "恢复 {target:?} 后落盘必须与内存一致");
+            assert!(cfg.profile_save_error.is_none());
+            assert!(matches!(
+                &actions[0],
+                DrawerAction::Toast { title, tone: Tone::Neutral, .. } if title.contains(target.label())
+            ));
+            let title = reset_confirm_title(target);
+            assert!(title.contains(target.label()), "确认框标题必须明确显示目标场景：{title}");
+            let desc = reset_confirm_description(target);
+            assert!(
+                desc.contains(target.label()) && desc.contains("仅将当前正在编辑"),
+                "确认框说明必须限定只还原目标场景：{desc}"
+            );
+            // 防止“所有场景都恢复成同一份默认”蒙混过关；极限回收额外核对其保护性默认。
+            if target != ProfileId::Daily {
+                assert_ne!(
+                    CleanProfile::default_for(target),
+                    CleanProfile::default_for(ProfileId::Daily)
+                );
+            }
+            if target == ProfileId::Extreme {
+                let d = cfg.store.get(target);
+                assert!(d.trim_allow_private && d.ai_protect_enable && !d.allow_ai_weight_trim);
+                assert_ne!(d.kernel_mask & clean::REDUCT_MODIFIEDLIST, 0);
+                assert_eq!(d.kernel_mask & clean::REDUCT_WORKINGSET, 0);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preset_reset_offscreen_requires_confirmation_and_never_writes_on_cancel_switch_or_close() {
+        let dir = temp_bucket("ui");
+        let path = dir.join("profiles.json");
+        let mut cfg = UiSettings::sandbox_for_tests(customized_store(ProfileId::AiWork));
+        // 单测唯一落盘出口：只允许写临时桶，绝不触碰真实 profiles.json。
+        cfg.test_profile_save_path = Some(path.clone());
+        let original = cfg.store.clone();
+        let mut h = ResetHarness::new(cfg);
+        let (mut ctx, mut target) = reset_ctx_and_target();
+
+        settle(&mut ctx, &mut target, &mut h, 45);
+        dump_preset_shot(&target, "01_rules_before_click.bmp");
+        assert!(!h.reset_dialog_open);
+        assert_eq!(h.cfg.store, original);
+
+        // 1) 首次点击「恢复默认设置」只打开二次确认，不提前恢复、不落盘、不提示。
+        click_at(&mut ctx, &mut target, &mut h, 465.0, 185.0);
+        settle(&mut ctx, &mut target, &mut h, 25);
+        assert_eq!(h.cfg.pending_reset_profile, Some(ProfileId::AiWork));
+        assert!(h.reset_dialog_open, "点击后必须显示二次确认框");
+        assert_eq!(h.cfg.store, original, "确认前绝不能提前恢复");
+        assert!(h.actions.is_empty());
+        assert!(!path.exists(), "确认前不得落盘");
+        dump_preset_shot(&target, "02_reset_confirm_dialog.bmp");
+
+        // 2) Esc 取消：关闭确认框、清空意图，不恢复、不落盘、无提示。
+        press_key(&mut ctx, &mut target, &mut h, Key::Escape);
+        settle(&mut ctx, &mut target, &mut h, 10);
+        assert!(!h.reset_dialog_open, "Esc 应关闭确认框");
+        assert!(h.cfg.pending_reset_profile.is_none());
+        assert_eq!(h.cfg.store, original);
+        assert!(h.actions.is_empty());
+        assert!(!path.exists());
+        dump_preset_shot(&target, "03_after_cancel.bmp");
+
+        // 2b) 重新打开后点击可见的「取消」按钮：同样关闭、不恢复、不落盘、无提示。
+        click_at(&mut ctx, &mut target, &mut h, 465.0, 185.0);
+        settle(&mut ctx, &mut target, &mut h, 20);
+        assert!(h.reset_dialog_open);
+        click_at(&mut ctx, &mut target, &mut h, 316.0, 330.0);
+        settle(&mut ctx, &mut target, &mut h, 10);
+        assert!(!h.reset_dialog_open, "点击「取消」应关闭确认框");
+        assert!(h.cfg.pending_reset_profile.is_none());
+        assert_eq!(h.cfg.store, original);
+        assert!(h.actions.is_empty());
+        assert!(!path.exists());
+
+        // 3) 确认期间场景被切走（例如托盘/外部切换）：过期确认作废并关闭，不串档恢复。
+        click_at(&mut ctx, &mut target, &mut h, 465.0, 185.0);
+        settle(&mut ctx, &mut target, &mut h, 20);
+        assert!(h.reset_dialog_open);
+        h.cfg.store.active = ProfileId::Gaming;
+        settle(&mut ctx, &mut target, &mut h, 5);
+        assert!(!h.reset_dialog_open, "目标已非当前编辑场景时确认框必须关闭");
+        assert!(h.cfg.pending_reset_profile.is_none());
+        assert_eq!(h.cfg.store.active, ProfileId::Gaming);
+        assert_eq!(h.cfg.store.get(ProfileId::AiWork), original.get(ProfileId::AiWork));
+        assert_eq!(h.cfg.store.get(ProfileId::Gaming), original.get(ProfileId::Gaming));
+        assert!(h.actions.is_empty());
+        assert!(!path.exists());
+        dump_preset_shot(&target, "04_after_scene_switch.bmp");
+        h.cfg.store.active = ProfileId::AiWork; // 仅恢复测试夹具的内存活跃场景，不写盘
+
+        // 4) 确认期间切换到其他分类：同样作废确认，不恢复。
+        click_at(&mut ctx, &mut target, &mut h, 465.0, 185.0);
+        settle(&mut ctx, &mut target, &mut h, 20);
+        assert!(h.reset_dialog_open);
+        h.active_tab = DrawerKind::Energy;
+        settle(&mut ctx, &mut target, &mut h, 5);
+        assert!(!h.reset_dialog_open);
+        assert!(h.cfg.pending_reset_profile.is_none());
+        assert_eq!(h.cfg.store, original);
+        assert!(h.actions.is_empty());
+        assert!(!path.exists());
+        h.active_tab = DrawerKind::Rules;
+        settle(&mut ctx, &mut target, &mut h, 5);
+
+        // 5) 确认期间关闭抽屉：作废并关闭确认框；重新打开抽屉绝不闪现旧确认框。
+        click_at(&mut ctx, &mut target, &mut h, 465.0, 185.0);
+        settle(&mut ctx, &mut target, &mut h, 20);
+        assert!(h.reset_dialog_open);
+        h.force_close_hub = true;
+        settle(&mut ctx, &mut target, &mut h, 3);
+        assert!(!h.reset_dialog_open, "关闭抽屉后旧确认框不得残留");
+        assert!(h.cfg.pending_reset_profile.is_none());
+        assert_eq!(h.cfg.store, original);
+        assert!(h.actions.is_empty());
+        assert!(!path.exists());
+        h.force_open_hub = true;
+        settle(&mut ctx, &mut target, &mut h, 50);
+        assert!(!h.reset_dialog_open, "重新打开抽屉不得自动弹出旧确认框");
+        assert_eq!(h.cfg.store, original);
+        assert!(!path.exists());
+        dump_preset_shot(&target, "05_after_close_and_reopen.bmp");
+
+        // 6) 真正确认：Tab 从默认聚焦的「取消」切到「恢复默认设置」，Enter 触发。
+        click_at(&mut ctx, &mut target, &mut h, 465.0, 185.0);
+        settle(&mut ctx, &mut target, &mut h, 20);
+        assert!(h.reset_dialog_open);
+        press_key(&mut ctx, &mut target, &mut h, Key::Tab);
+        press_key(&mut ctx, &mut target, &mut h, Key::Enter);
+        settle(&mut ctx, &mut target, &mut h, 25);
+        assert!(!h.reset_dialog_open, "确认后对话框应关闭");
+        assert!(h.cfg.pending_reset_profile.is_none());
+        assert_eq!(
+            h.cfg.store.get(ProfileId::AiWork),
+            &CleanProfile::default_for(ProfileId::AiWork),
+            "确认后应恢复当前编辑场景的内置默认"
+        );
+        assert_eq!(h.cfg.store.active, ProfileId::AiWork);
+        for other in ProfileId::ALL.into_iter().filter(|id| *id != ProfileId::AiWork) {
+            assert_eq!(h.cfg.store.get(other), original.get(other), "确认恢复不得改动其他预设");
+        }
+        assert!(h.cfg.profile_save_error.is_none());
+        let disk = profiles::load_store_from_path(&path, None);
+        assert!(disk.warning.is_none());
+        assert_eq!(disk.store, h.cfg.store, "确认恢复后落盘必须与内存一致");
+        assert_eq!(h.actions.len(), 1);
+        assert!(matches!(
+            &h.actions[0],
+            DrawerAction::Toast { title, tone: Tone::Neutral, .. } if title.contains("AI 工作")
+        ));
+        dump_preset_shot(&target, "06_after_confirm.bmp");
+
+        // 7) 重复恢复（同一 UI 路径，改用鼠标点击红色「恢复默认设置」确认按钮）：
+        //    仍成功、结果幂等、落盘一致并再次提示。
+        let after_first = h.cfg.store.clone();
+        h.actions.clear();
+        click_at(&mut ctx, &mut target, &mut h, 465.0, 185.0);
+        settle(&mut ctx, &mut target, &mut h, 20);
+        assert!(h.reset_dialog_open);
+        click_at(&mut ctx, &mut target, &mut h, 408.0, 330.0);
+        settle(&mut ctx, &mut target, &mut h, 25);
+        assert_eq!(h.cfg.store, after_first, "重复恢复必须幂等");
+        assert_eq!(profiles::load_store_from_path(&path, None).store, h.cfg.store);
+        assert_eq!(h.actions.len(), 1);
+        assert!(matches!(&h.actions[0], DrawerAction::Toast { tone: Tone::Neutral, .. }));
+        assert!(h.cfg.profile_save_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

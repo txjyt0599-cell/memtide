@@ -24,6 +24,7 @@ pub(crate) const DEFAULT_PORT: u32 = 52427;
 const DEFAULT_COOLDOWN_SEC: u64 = 10;
 const MAX_BODY: usize = 64 * 1024;
 const MAX_HEAD: usize = 16 * 1024;
+const MAX_MCP_RESPONSE_BYTES: usize = 16 * MAX_BODY; // 1 MiB 封顶，防无 Content-Length 异常响应无限吃内存
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MCP_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_CONCURRENT_CONNS: usize = 8;
@@ -706,12 +707,23 @@ fn http_call(port: u32, method: &str, path: &str, token: &str, body: Option<&str
     let mut body = String::new();
     match content_length {
         Some(n) => {
+            if n > MAX_MCP_RESPONSE_BYTES {
+                return Err(format!("响应体超过 {MAX_MCP_RESPONSE_BYTES} 字节安全上限"));
+            }
             let mut buf = vec![0u8; n];
             reader.read_exact(&mut buf).map_err(|e| format!("读取响应体失败: {e}"))?;
             body = String::from_utf8_lossy(&buf).into_owned();
         }
         None => {
-            reader.read_to_string(&mut body).map_err(|e| format!("读取响应体失败: {e}"))?;
+            let mut raw = Vec::new();
+            reader
+                .take((MAX_MCP_RESPONSE_BYTES + 1) as u64)
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("读取响应体失败: {e}"))?;
+            if raw.len() > MAX_MCP_RESPONSE_BYTES {
+                return Err(format!("响应体超过 {MAX_MCP_RESPONSE_BYTES} 字节安全上限"));
+            }
+            body = String::from_utf8_lossy(&raw).into_owned();
         }
     }
     Ok((status, body))
@@ -1102,5 +1114,37 @@ mod tests {
         assert_eq!(unk["error"]["code"], -32601);
         let bogus: Value = serde_json::from_str(&handle_line(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"bogus","arguments":{}}}"#, DEFAULT_PORT).unwrap()).unwrap();
         assert_eq!(bogus["result"]["isError"], true);
+    }
+
+    #[test]
+    fn http_call_caps_response_without_content_length() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            for i in 0..2 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let _ = s.read(&mut req_buf);
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(head.as_bytes());
+                if i == 0 {
+                    let _ = s.write_all(br#"{"ok":true}"#);
+                } else {
+                    let oversized = vec![b'x'; MAX_MCP_RESPONSE_BYTES + 64];
+                    let _ = s.write_all(&oversized);
+                }
+            }
+        });
+
+        let (st, ok_body) = http_call(u32::from(port), "GET", "/v1/status", "tok", None).unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(ok_body, r#"{"ok":true}"#);
+
+        let err = http_call(u32::from(port), "GET", "/v1/status", "tok", None).unwrap_err();
+        assert!(err.contains("上限"), "err={err}");
+
+        server.join().unwrap();
     }
 }

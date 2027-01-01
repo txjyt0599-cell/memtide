@@ -39,8 +39,8 @@ use crate::inventory::{Inventory, ProcInfo, Sampler};
 use crate::proc_util::{file_signature, glob_match, listening_pid_for_tcp_port, unix_ms, unix_secs};
 use crate::profiles::CleanProfile;
 use crate::trim::{
-    ComfyFreeResult, TrimRequest, TrimResult, comfy_check_queue_idle, comfy_port_from_url,
-    shared_gate_allows, shared_ratio_raw,
+    ComfyFreeResult, TrimOutcome, TrimRequest, TrimResult, comfy_check_queue_idle,
+    comfy_port_from_url, shared_gate_allows, shared_ratio_raw,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -57,7 +57,13 @@ pub const AUTO_COOLDOWN_SECS: u64 = 30;
 /// 自动清理因 `ai_busy` / `no_op` / 失败未执行时的重试退避窗（秒），防止后台循环每秒空转并反复探测 ComfyUI。
 pub const AUTO_SKIP_BACKOFF_SECS: i64 = 30;
 pub const COMFY_FREE_TIMEOUT_MS: u64 = 5000;
-const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
+/// 自动清理对“真实权限拒绝”的有限退避：按进程身份 (pid, creation_time) 记录，60s 起步指数增长，封顶 15 分钟；到期恢复。
+pub const TRIM_DENIED_BACKOFF_BASE_SECS: u64 = 60;
+pub const TRIM_DENIED_BACKOFF_MAX_SECS: u64 = 900;
+/// 真实权限拒绝历史的保留时长（距最后一次拒绝）：期间即使退避窗已过、允许重试，也保留连续拒绝次数供下一次升级；超过则清理（历史有界）。
+pub const TRIM_DENIED_HISTORY_TTL_SECS: u64 = 3600;
+/// 真实权限拒绝历史表容量上限：超出时只淘汰“当前不拦截且历史最旧”的条目，正在退避窗内的条目永不淘汰。
+pub const TRIM_DENIED_HISTORY_MAX_ENTRIES: usize = 256;
 /// 进程快照复用 TTL（防 auto_tick / energy / HTTP 毫秒内争抢采样器）
 const SNAPSHOT_TTL: Duration = Duration::from_millis(500);
 
@@ -410,6 +416,12 @@ impl Rules {
             exe_contains: None,
             reason: reason.to_string(),
         };
+        let prot_cmd = |name: &str, needle: &str, reason: &str| ProtectRule {
+            name: name.to_string(),
+            cmdline_contains: Some(needle.to_string()),
+            exe_contains: None,
+            reason: reason.to_string(),
+        };
         let ai_name = |name: &str| AiRule { name: Some(name.to_string()), cmdline_contains: None };
         let ai_py = |needle: &str| AiRule {
             name: Some("python*.exe".to_string()),
@@ -445,7 +457,15 @@ impl Rules {
                 prot("nvcontainer.exe", "gpu driver service"),
                 prot("NVDisplay.Container.exe", "gpu driver service"),
                 prot("igfxEM.exe", "gpu driver service"),
-                // ── 3) 桌面增强与常用工具链 ──
+                // ── 3) DSH / AGY / Magpie 本机核心工具链 ──
+                // 精准保护 DSH 宿主 node.exe（按命令行匹配 .dsh / deepseek-harness / dsh），
+                // 不再一刀切锁死所有普通 Node.js 开发服务器。
+                prot_cmd("node.exe", ".dsh", "DSH runtime (node)"),
+                prot_cmd("node.exe", "deepseek-harness", "DSH runtime (node)"),
+                prot_cmd("node.exe", "dsh", "DSH runtime (node)"),
+                prot("dsh-*.exe", "DSH runtime"),
+                prot("agy.exe", "AGY runtime"),
+                prot("agy-*.exe", "AGY runtime"),
                 prot("magpie.exe", "display scaler (Magpie)"),
                 prot("magpie-*.exe", "display scaler (Magpie)"),
                 // ── 4) 反作弊内核与游戏安全守护（公开清理器头号排除项，防安全违规/闪退） ──
@@ -524,7 +544,7 @@ impl Rules {
                 prot("elasticsearch*.exe", "local database"),
             ],
             ai: vec![
-                // ── 主流本地大模型 / 绘图 / 语音推理引擎（含 Brilliance/Radiance、Strata/PolyStrata 等） ──
+                // ── 本机实测 & 开源推理引擎（Brilliance/Radiance / Strata/PolyStrata / KVMem / llama.cpp / Ollama / ComfyUI / GPT-SoVITS / MaidWhisper） ──
                 ai_name("radiance*.exe"),
                 ai_name("rad-sidecar*.exe"),
                 ai_name("rad-drafter*.exe"),
@@ -537,6 +557,7 @@ impl Rules {
                 ai_name("llama-server*.exe"),
                 ai_name("llama-cli*.exe"),
                 ai_name("llama-bench*.exe"),
+                ai_name("llama-kvmem*.exe"),
                 ai_name("llama-mtmd*.exe"),
                 ai_name("llama-quantize*.exe"),
                 ai_name("llama-swap*.exe"),
@@ -545,6 +566,8 @@ impl Rules {
                 ai_name("ollama_llama_server.exe"),
                 ai_name("ollama*.exe"),
                 ai_name("comfyui*.exe"),
+                ai_name("MaidWhisperClient.exe"),
+                // ── 主流本地大模型 / 绘图 / 语音推理引擎 ──
                 ai_name("koboldcpp*.exe"),
                 ai_name("LM Studio.exe"),
                 ai_name("lms.exe"),
@@ -567,8 +590,10 @@ impl Rules {
                 ai_py("polystrata"),
                 ai_py("--engine strata"),
                 ai_py("strata_server"),
+                ai_py("kvmem"),
                 ai_py("gpt-sovits"),
                 ai_py("gpt_sovits"),
+                ai_py("maidwhisper"),
                 ai_py("faster_whisper"),
                 ai_py("fish_speech"),
                 ai_py("cosyvoice"),
@@ -906,7 +931,7 @@ pub fn builtin_rule_stats() -> (usize, usize) {
 /// 空闲时做 `EmptyWorkingSet` 会把权重踢出 RAM 造成下次推理重新读盘，默认保护免修剪且免 EcoQoS 节流。
 fn is_mmap_model_profile(info: &ProcInfo) -> bool {
     const PATTERNS: &[&str] = &[
-        // Brilliance (Radiance) / Strata (PolyStrata) / llama.cpp / Ollama 原生推理宿主
+        // Brilliance (Radiance) / Strata (PolyStrata) / KVMem / llama.cpp / Ollama
         "radiance*.exe",
         "rad-sidecar*.exe",
         "rad-drafter*.exe",
@@ -915,8 +940,8 @@ fn is_mmap_model_profile(info: &ProcInfo) -> bool {
         "llama-server*.exe",
         "llama-cli*.exe",
         "llama-bench*.exe",
+        "llama-kvmem*.exe",
         "llama-mtmd*.exe",
-        "llama-quantize*.exe",
         "llama-swap*.exe",
         "ik_llama*.exe",
         "ollama*.exe",
@@ -1088,6 +1113,10 @@ fn classify(info: &ProcInfo, ctx: &ClassifyCtx) -> Classification {
             format!("protected:{}", rule.reason)
         };
         return mk(ProcClass::Protected, reason);
+    }
+    // 对无法读到命令行的 node.exe 做保守保护（防非提权/受限权限下误伤 DSH）
+    if lname == "node.exe" && info.cmdline.is_empty() {
+        return mk(ProcClass::Protected, "protected:DSH runtime (node)".to_string());
     }
 
     let busy = info.cpu_percent >= ctx.cfg.cpu_busy_percent as f32;
@@ -1278,10 +1307,19 @@ pub struct CleanOutcome {
     pub target_private_commit_delta_bytes: i64,
     pub page_fault_delta: i64,
     pub trims_ok: u32,
+    /// 进入修剪执行阶段、被策略闸门判定跳过（小工作集/共享占比/私有页上限）或安全跳过（已退出/身份变化）的数量。
+    pub trims_skipped: u32,
     pub trims_failed: u32,
+    /// 每个进入修剪执行阶段的进程恰一行（成功/跳过/真实失败），已脱敏单行中文，长度 == trims_ok+trims_skipped+trims_failed。
+    pub trim_details: Vec<String>,
     pub coop_ok: u32,
     pub coop_failed: u32,
     pub kernel_ok: u32,
+    /// 仅计内核区域跳过（跨会话闸门跳过 + 版本门控不支持），不计入 kernel_failures。
+    pub kernel_skipped: u32,
+    pub kernel_skip_reason: Option<String>,
+    /// 内核已真实执行但跨会话共享状态写入失败（不算失败也不算跳过，仅显式告警）。
+    pub kernel_state_write_failed: bool,
     pub kernel_failures: u32,
     pub auto_skipped: Option<String>,
     pub error: Option<String>,
@@ -1360,6 +1398,8 @@ struct PlanOpts {
     bounce_cooled: HashSet<(u32, u64)>,
     /// 预览后执行动作级冻结上限：只允许保持、降级或跳过，绝不升级动作或新增对象（修复 P2-04）。
     preview_caps: Option<HashMap<(u32, u64), PreviewActionCap>>,
+    /// 自动清理专用：当前处于“真实权限拒绝”有限退避窗内的进程身份集合；手动/预览入口恒为空。
+    denied_backoff: HashSet<(u32, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1466,6 +1506,15 @@ fn build_plan(inv: &Inventory, cfg: &Config, rules: &Rules, opts: &PlanOpts) -> 
             protected.add(cls.class, &cls.reason, &p.name);
             continue;
         }
+        // 身份不可核实（采样时读不到创建时间）：绝不进入执行阶段，规划期即排除，不计入执行期统计
+        if p.creation_time == 0 {
+            skipped.push(SkippedItem {
+                pid: p.pid,
+                name: p.name.clone(),
+                reason: "identity_unverifiable".into(),
+            });
+            continue;
+        }
         if cls.class == ProcClass::AiIdle && !opts.allow_ai_idle && !named {
             skipped.push(SkippedItem {
                 pid: p.pid,
@@ -1494,6 +1543,16 @@ fn build_plan(inv: &Inventory, cfg: &Config, rules: &Rules, opts: &PlanOpts) -> 
                 pid: p.pid,
                 name: p.name.clone(),
                 reason: "bounce_back_cooldown".into(),
+            });
+            continue;
+        }
+        // 自动清理：对持续“真实权限拒绝”的进程按身份 (pid, creation_time) 有限退避，到期自动恢复；
+        // 手动/预览入口 opts.denied_backoff 恒为空不受影响；PID 复用时 creation_time 不同不会命中旧条目。
+        if opts.denied_backoff.contains(&(p.pid, p.creation_time)) {
+            skipped.push(SkippedItem {
+                pid: p.pid,
+                name: p.name.clone(),
+                reason: "trim_denied_backoff".into(),
             });
             continue;
         }
@@ -1722,7 +1781,7 @@ fn plan_notes() -> Vec<&'static str> {
         "execution order is trim -> cooperative release -> kernel clean last",
         "shared_dominant requires both shared_ratio >= SharedRatioThreshold AND private_ws <= MaxSafePrivateWsMb (EmptyWorkingSet trims all trimmable pages of the matched process)",
         "full trim (private-dominated) is controlled independently by TrimAllowPrivate (no longer locked to mode=deep); it may compress or page out private dirty pages",
-        "mmap AI runtimes (Brilliance/Radiance/Strata/PolyStrata/llama-server/ollama/koboldcpp/sd.exe/whisper-server) skip EmptyWorkingSet while AiIdle unless AllowAiWeightTrim=true",
+        "mmap AI runtimes (Brilliance/Radiance/Strata/llama-server/ollama/koboldcpp/sd.exe) skip EmptyWorkingSet while AiIdle unless AllowAiWeightTrim=true",
         "cooperative release checks ComfyUI GET /queue for empty running+pending before POST /free (loopback only, unload_models=false by default)",
         "System/Self/Protected/AiBusy take precedence over Foreground and can never be bypassed by trim_allow",
     ]
@@ -1847,10 +1906,6 @@ pub fn try_acquire_clean_lock() -> Option<CleanBusyGuard> {
 }
 
 /// 记录刚修剪成功的进程工作集落差，用于后续识别快速回涨。
-fn record_trimmed_for_bounce(pid: u32, creation_time: u64, ws_before: u64, ws_after: u64) {
-    record_trimmed_for_bounce_at(pid, creation_time, ws_before, ws_after, Instant::now());
-}
-
 fn record_trimmed_for_bounce_at(
     pid: u32,
     creation_time: u64,
@@ -1872,6 +1927,143 @@ fn record_trimmed_for_bounce_at(
     entry.last_trimmed_at = now;
     entry.ws_before = ws_before;
     entry.ws_after = ws_after;
+}
+
+// ---------------------------------------------------------------------------
+// 自动清理：真实权限拒绝的有限退避（按进程身份，不误伤 PID 复用；手动清理不受限）
+// 当前是否拦截（retry_after > now）与历史保留（last_denied_at + TTL / 容量上限）分离
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct DeniedBackoffEntry {
+    /// 连续真实权限拒绝次数（历史保留期内不清零，用于指数升级）。
+    denials: u32,
+    /// 当前退避窗截止时刻：仅 `retry_after > now` 的条目参与“拦截”判定。
+    retry_after: Instant,
+    /// 最近一次真实权限拒绝时刻：历史保留期从此刻起算（到期只是“放行重试”，不删除历史）。
+    last_denied_at: Instant,
+}
+
+static TRIM_DENIED_BACKOFF: OnceLock<Mutex<HashMap<(u32, u64), DeniedBackoffEntry>>> = OnceLock::new();
+
+fn trim_denied_map() -> &'static Mutex<HashMap<(u32, u64), DeniedBackoffEntry>> {
+    TRIM_DENIED_BACKOFF.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 第 `denials` 次连续真实权限拒绝后的退避秒数：60, 120, 240, 480, 900, 900, ...（有限封顶，到期恢复）。
+fn denied_backoff_secs(denials: u32) -> u64 {
+    let shift = denials.saturating_sub(1).min(4);
+    (TRIM_DENIED_BACKOFF_BASE_SECS << shift).min(TRIM_DENIED_BACKOFF_MAX_SECS)
+}
+
+/// 清理“历史保留期”已过的条目（按 `last_denied_at` 计，与是否仍在拦截窗无关）。
+/// 仍在保留期内的过期条目**保留**：自动任务只有在退避到期后才会重试，重试再次被拒时要靠这段历史升级退避。
+fn trim_denied_prune(map: &mut HashMap<(u32, u64), DeniedBackoffEntry>, now: Instant) {
+    let ttl = Duration::from_secs(TRIM_DENIED_HISTORY_TTL_SECS);
+    map.retain(|_, v| v.retry_after > now || now.saturating_duration_since(v.last_denied_at) < ttl);
+}
+
+/// 淘汰至多 `want` 个“当前不拦截（retry_after <= now）且历史最旧”的条目，返回实际淘汰数。
+/// 正在退避窗内的活跃条目永不被淘汰。
+fn trim_denied_evict_expired(
+    map: &mut HashMap<(u32, u64), DeniedBackoffEntry>,
+    now: Instant,
+    want: usize,
+) -> usize {
+    if want == 0 {
+        return 0;
+    }
+    let mut evictable: Vec<((u32, u64), Instant)> = map
+        .iter()
+        .filter(|(_, v)| v.retry_after <= now)
+        .map(|(k, v)| (*k, v.last_denied_at))
+        .collect();
+    evictable.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    let mut evicted = 0usize;
+    for (k, _) in evictable {
+        if evicted >= want {
+            break;
+        }
+        if map.remove(&k).is_some() {
+            evicted += 1;
+        }
+    }
+    evicted
+}
+
+/// 记录一次真实权限拒绝（仅自动清理调用）：同一进程身份连续拒绝则指数延长，封顶 15 分钟。
+/// 只清理保留期已过的历史；到期放行后的再次被拒仍按上次历史升级（不会从 60s 重来）。
+///
+/// 容量上限（`TRIM_DENIED_HISTORY_MAX_ENTRIES`）：
+/// - 已存在身份：始终可更新（不新增条目，不淘汰任何活跃记录）；
+/// - 新身份：容量已满时，只有存在“当前不拦截且已到期”的可淘汰历史才按旧策略腾位（历史最旧优先）；
+///   若全部条目都在拦截中（可淘汰集为空），**拒绝收录**该新身份——不抹除已有活跃记录、不突破上限；
+///   这只是一条退避记录缺失，不影响本次真实失败统计（调用方仍计 trims_failed 并记录明细）。
+fn trim_denied_record(map: &mut HashMap<(u32, u64), DeniedBackoffEntry>, identity: (u32, u64), now: Instant) {
+    if identity.1 == 0 {
+        return; // 无创建时间无法区分 PID 复用，不建退避条目
+    }
+    trim_denied_prune(map, now);
+    if let Some(entry) = map.get_mut(&identity) {
+        // 已存在身份：即使容量已满且全部活跃也可继续升级历史
+        entry.denials = entry.denials.saturating_add(1);
+        entry.retry_after = now + Duration::from_secs(denied_backoff_secs(entry.denials));
+        entry.last_denied_at = now;
+        return;
+    }
+    if map.len() >= TRIM_DENIED_HISTORY_MAX_ENTRIES {
+        // 需要腾出 (超出量 + 1) 个位置才能收录新身份；先确认可淘汰历史足够，再动手淘汰（不足则原样拒绝，不动表）
+        let need = map.len().saturating_sub(TRIM_DENIED_HISTORY_MAX_ENTRIES) + 1;
+        let evictable = map.values().filter(|v| v.retry_after <= now).count();
+        if evictable < need {
+            // 可淘汰集不足（典型：全部条目都在拦截中）→ 拒绝收录新增身份，已有活跃记录原样保留
+            return;
+        }
+        if trim_denied_evict_expired(map, now, need) < need {
+            return; // 防御：可淘汰数已核对，理论上不会发生
+        }
+    }
+    map.insert(
+        identity,
+        DeniedBackoffEntry {
+            denials: 1,
+            retry_after: now + Duration::from_secs(denied_backoff_secs(1)),
+            last_denied_at: now,
+        },
+    );
+}
+
+/// 查询当前仍在权限拒绝退避窗内的进程身份集合（只读语义：仅清理保留期已过的历史，
+/// 到期放行不删除历史，供 `record_trim_denied_at` 升级连续拒绝次数）。
+fn trim_denied_blocked(map: &mut HashMap<(u32, u64), DeniedBackoffEntry>, now: Instant) -> HashSet<(u32, u64)> {
+    trim_denied_prune(map, now);
+    map.iter()
+        .filter(|(_, v)| v.retry_after > now)
+        .map(|(k, _)| *k)
+        .collect()
+}
+
+fn record_trim_denied_at(identity: (u32, u64), now: Instant) {
+    if identity.1 == 0 {
+        return;
+    }
+    let mut map = trim_denied_map().lock().unwrap_or_else(|e| e.into_inner());
+    trim_denied_record(&mut map, identity, now);
+}
+
+fn clear_trim_denied(identity: (u32, u64)) {
+    if identity.1 == 0 {
+        return;
+    }
+    let mut map = trim_denied_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(&identity);
+}
+
+/// 当前仍在权限拒绝退避窗内的进程身份集合（`plan_opts_for_profile` 用于规划期排除）。
+/// 到期条目会“放行重试”但历史保留至 `TRIM_DENIED_HISTORY_TTL_SECS`，避免每次重试都从 60s 重来。
+fn denied_backoff_identities_at(now: Instant) -> HashSet<(u32, u64)> {
+    let mut map = trim_denied_map().lock().unwrap_or_else(|e| e.into_inner());
+    trim_denied_blocked(&mut map, now)
 }
 
 /// 检查是否存在仍在 60 秒回涨观察窗内且尚未触发冷却的进程（用于后台托盘按需轻探针，零空转）。
@@ -2059,16 +2251,251 @@ pub struct LastClean {
     pub mode: String,
     pub reason: String,
     pub ok: bool,
+    /// 与 CleanOutcome.status 同口径：ok / partial / failed / skipped / no_op。
+    pub status: String,
     pub freed_bytes: u64,
     pub before_used: u64,
     pub after_used: u64,
     pub duration_ms: u64,
     pub trims_ok: u32,
+    pub trims_skipped: u32,
     pub trims_failed: u32,
+    pub trim_details: Vec<String>,
     pub trimmed_pids: Vec<u32>,
     pub cooperative_ok: bool,
+    pub coop_ok: u32,
+    pub coop_failed: u32,
+    pub kernel_ok: u32,
+    pub kernel_skipped: u32,
+    pub kernel_skip_reason: Option<String>,
+    pub kernel_state_write_failed: bool,
     pub kernel_failures: u32,
     pub elevated: bool,
+}
+
+/// 两个执行入口共用的唯一统计/判定/落账口径（逐进程修剪、协作释放、内核区域）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CleanTally {
+    trims_ok: u32,
+    trims_skipped: u32,
+    trims_failed: u32,
+    coop_ok: u32,
+    coop_failed: u32,
+    kernel_ok: u32,
+    kernel_skipped: u32,
+    kernel_failures: u32,
+}
+
+impl CleanTally {
+    fn actual_success(&self) -> u32 {
+        self.trims_ok
+            .saturating_add(self.coop_ok)
+            .saturating_add(self.kernel_ok)
+    }
+
+    fn real_failures(&self) -> u32 {
+        self.trims_failed
+            .saturating_add(self.coop_failed)
+            .saturating_add(self.kernel_failures)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CleanVerdict {
+    ok: bool,
+    status: CleanStatus,
+    executed: bool,
+}
+
+/// 统一判定（两入口与 LastClean/日志/JSON 共用唯一口径）：
+/// - 有真实失败：有真实成功 → Partial，否则 Failed；ok=false；
+/// - 无真实失败且有真实成功 → Ok；ok=true；
+/// - 既无真实成功也无真实失败（全跳过/零动作）→ Skipped，ok=false，executed=false：
+///   不冒充已清理，不写 LastClean/StatisticLastReduct，靠 next_auto_backoff_until 的 30s 退避防空转。
+fn classify_clean_tally(t: &CleanTally) -> CleanVerdict {
+    let actual_success = t.actual_success();
+    let real_failures = t.real_failures();
+    if real_failures > 0 {
+        let status = if actual_success > 0 {
+            CleanStatus::Partial
+        } else {
+            CleanStatus::Failed
+        };
+        CleanVerdict {
+            ok: false,
+            status,
+            executed: true,
+        }
+    } else if actual_success > 0 {
+        CleanVerdict {
+            ok: true,
+            status: CleanStatus::Ok,
+            executed: true,
+        }
+    } else {
+        CleanVerdict {
+            ok: false,
+            status: CleanStatus::Skipped,
+            executed: false,
+        }
+    }
+}
+
+/// 由统一统计构造 LastClean（两入口共用，保证本地/API/日志/LastClean 字段完全同源）。
+#[allow(clippy::too_many_arguments)]
+fn build_last_clean(
+    time_unix: i64,
+    time_ms: u64,
+    mode: &str,
+    reason: &str,
+    tally: &CleanTally,
+    verdict: &CleanVerdict,
+    trimmed_pids: Vec<u32>,
+    trim_details: &[String],
+    freed_bytes: u64,
+    before_used: u64,
+    after_used: u64,
+    duration_ms: u64,
+    kernel_skip_reason: Option<String>,
+    kernel_state_write_failed: bool,
+) -> LastClean {
+    LastClean {
+        time_unix,
+        time_ms,
+        mode: mode.to_string(),
+        reason: reason.to_string(),
+        ok: verdict.ok,
+        status: verdict.status.as_str().to_string(),
+        freed_bytes,
+        before_used,
+        after_used,
+        duration_ms,
+        trims_ok: tally.trims_ok,
+        trims_skipped: tally.trims_skipped,
+        trims_failed: tally.trims_failed,
+        trim_details: trim_details.to_vec(),
+        trimmed_pids,
+        cooperative_ok: tally.coop_ok > 0,
+        coop_ok: tally.coop_ok,
+        coop_failed: tally.coop_failed,
+        kernel_ok: tally.kernel_ok,
+        kernel_skipped: tally.kernel_skipped,
+        kernel_skip_reason,
+        kernel_state_write_failed,
+        kernel_failures: tally.kernel_failures,
+        elevated: true,
+    }
+}
+
+/// 逐项修剪汇总（含逐项明细，长度恒等于 ok+skipped+failed）。
+#[derive(Debug, Clone, Default)]
+struct TrimTally {
+    ok: u32,
+    skipped: u32,
+    failed: u32,
+    ws_reclaimed_bytes: u64,
+    target_commit_delta: i64,
+    page_fault_delta: i64,
+    ok_pids: Vec<u32>,
+    details: Vec<String>,
+}
+
+/// 两入口共用的修剪请求构造（规划闸门与执行闸门 100% 同口径）。
+fn trim_request_for(
+    item: &PlannedItem,
+    kind: TrimKind,
+    cfg: &Config,
+    min_ws_bytes: u64,
+    max_safe_private_bytes: u64,
+) -> TrimRequest {
+    TrimRequest {
+        pid: item.pid,
+        expected_name: Some(item.name.clone()),
+        expected_creation_time: Some(item.creation_time),
+        allow_private: kind == TrimKind::Full,
+        min_ws_bytes,
+        bypass_min_ws: item.bypass_min_ws,
+        shared_ratio_threshold: cfg.shared_ratio_threshold,
+        max_safe_private_ws_bytes: max_safe_private_bytes,
+    }
+}
+
+/// 归并单个修剪结果（两入口共用）：
+/// - 只有 outcome==Success 才计成功；Skipped（策略闸门/已退出/身份变化）与 Failed 分开计数；
+/// - 回收量只在“成功且前后采样都已知”时累加：后采样失败绝不把 ws_after 当 0 虚报回收量，也不加入回涨观察；
+/// - 自动清理仅对真实权限拒绝（is_permission_denied）按进程身份建立/延长有限退避；
+///   成功或非权限结果清除该身份的旧退避；手动清理不建立也不延长退避。
+fn apply_trim_result(
+    tr: &TrimResult,
+    identity: (u32, u64),
+    is_auto: bool,
+    tally: &mut TrimTally,
+    now: Instant,
+) {
+    match tr.outcome {
+        TrimOutcome::Success => {
+            tally.ok = tally.ok.saturating_add(1);
+            tally.ok_pids.push(tr.pid);
+            if let (Some(before), Some(after)) = (tr.ws_before, tr.ws_after) {
+                let drop = before.saturating_sub(after);
+                tally.ws_reclaimed_bytes = tally.ws_reclaimed_bytes.saturating_add(drop);
+                // 后采样成功（回收量可信）且身份可核对时才进入回涨观察
+                if identity.1 != 0 {
+                    record_trimmed_for_bounce_at(identity.0, identity.1, before, after, now);
+                }
+            }
+            if let (Some(before), Some(after)) = (tr.private_commit_before, tr.private_commit_after) {
+                tally.target_commit_delta = tally
+                    .target_commit_delta
+                    .saturating_add(after as i64 - before as i64);
+            }
+            if let (Some(before), Some(after)) = (tr.page_faults_before, tr.page_faults_after) {
+                tally.page_fault_delta = tally
+                    .page_fault_delta
+                    .saturating_add(after as i64 - before as i64);
+            }
+            // 成功说明权限拒绝已解除：清除该身份的退避记录
+            clear_trim_denied(identity);
+        }
+        TrimOutcome::Skipped => {
+            tally.skipped = tally.skipped.saturating_add(1);
+            if is_auto {
+                // 执行期策略/安全跳过不是权限拒绝，也不延续旧的拒绝退避
+                clear_trim_denied(identity);
+            }
+        }
+        TrimOutcome::Failed => {
+            tally.failed = tally.failed.saturating_add(1);
+            if is_auto {
+                if tr.is_permission_denied() {
+                    record_trim_denied_at(identity, now);
+                } else {
+                    clear_trim_denied(identity);
+                }
+            }
+        }
+    }
+    tally.details.push(tr.detail.clone());
+}
+
+/// 从内核报告汇总三类内核计数（两入口共用；闸门跳过时 steps 为空、skipped_regions>0，与不支持步骤不相交，不重复计数）。
+fn summarize_kernel_report(report: &clean::CleanReport) -> (u32, u32, u32, Option<String>, bool) {
+    let kernel_ok = report.steps.iter().filter(|s| s.ok).count() as u32;
+    let kernel_failures = report
+        .steps
+        .iter()
+        .filter(|s| !s.ok && s.status != clean::STATUS_NOT_SUPPORTED)
+        .count() as u32;
+    let unsupported = report.steps.iter().filter(|s| s.is_not_supported()).count() as u32;
+    let kernel_skipped = report.skipped_regions.saturating_add(unsupported);
+    let kernel_skip_reason = report.skip_reason_code().map(str::to_string);
+    (
+        kernel_ok,
+        kernel_skipped,
+        kernel_failures,
+        kernel_skip_reason,
+        report.state_write_failed(),
+    )
 }
 
 pub fn last_clean() -> Option<LastClean> {
@@ -2246,6 +2673,12 @@ fn plan_opts_for_profile(
     let comfy_pid = comfy_port_pid_for(cfg);
     let comfy_queue_busy = probe_comfy_queue_busy(inv, cfg, rules, comfy_pid);
     let bounce_cooled = evaluate_bounce_cooldown(inv, profile.respect_bounce_cooldown);
+    // 仅自动清理应用“真实权限拒绝”有限退避；手动/预览/热键/托盘入口恒为空，不受限
+    let denied_backoff = if is_auto {
+        denied_backoff_identities_at(Instant::now())
+    } else {
+        HashSet::new()
+    };
     let eff_mask = effective_kernel_mask(profile, is_auto);
     if is_auto && (profile.kernel_mask & clean::REDUCT_WORKINGSET) != 0 && profile.ai_protect_enable
     {
@@ -2271,6 +2704,7 @@ fn plan_opts_for_profile(
         comfy_queue_busy,
         bounce_cooled,
         preview_caps,
+        denied_backoff,
     }
 }
 
@@ -2323,6 +2757,7 @@ pub fn ui_status() -> StatusSnapshot {
         comfy_queue_busy,
         bounce_cooled,
         preview_caps: None,
+        denied_backoff: HashSet::new(),
     };
     let plan = build_plan(&inv, &cfg, &rules, &opts);
     let en = crate::energy::status();
@@ -2485,34 +2920,14 @@ fn execute_profile_with_inv(
     let min_ws_bytes = cfg.min_trim_working_set_mb as u64 * 1024 * 1024;
     let max_safe_private_bytes = cfg.max_safe_private_ws_mb as u64 * 1024 * 1024;
 
-    // 1) 逐进程修剪（先收后扫，记录回涨跟踪与五维真实指标）
-    let mut trims: Vec<TrimResult> = Vec::new();
-    let mut ws_reclaimed_bytes: u64 = 0;
-    let mut target_commit_delta: i64 = 0;
-    let mut page_fault_delta: i64 = 0;
+    // 1) 逐进程修剪（与 API 入口共用 trim_request_for/apply_trim_result：三分类计数、真实回收量、有限退避）
+    let mut trim_tally = TrimTally::default();
+    let trim_now = Instant::now();
     for item in &plan.items {
         if let Some(kind) = item.trim_kind {
-            let trim_req = TrimRequest {
-                pid: item.pid,
-                expected_name: Some(item.name.clone()),
-                expected_creation_time: Some(item.creation_time),
-                allow_private: kind == TrimKind::Full,
-                min_ws_bytes,
-                bypass_min_ws: item.bypass_min_ws,
-                shared_ratio_threshold: cfg.shared_ratio_threshold,
-                max_safe_private_ws_bytes: max_safe_private_bytes,
-            };
+            let trim_req = trim_request_for(item, kind, &cfg, min_ws_bytes, max_safe_private_bytes);
             let tr = crate::trim::trim_process_with(&trim_req);
-            if tr.ok {
-                ws_reclaimed_bytes = ws_reclaimed_bytes
-                    .saturating_add(tr.ws_before.saturating_sub(tr.ws_after));
-                target_commit_delta = target_commit_delta
-                    .saturating_add(tr.private_commit_after as i64 - tr.private_commit_before as i64);
-                page_fault_delta = page_fault_delta
-                    .saturating_add(tr.page_faults_after as i64 - tr.page_faults_before as i64);
-                record_trimmed_for_bounce(item.pid, item.creation_time, tr.ws_before, tr.ws_after);
-            }
-            trims.push(tr);
+            apply_trim_result(&tr, (item.pid, item.creation_time), is_auto, &mut trim_tally, trim_now);
         }
     }
 
@@ -2538,97 +2953,127 @@ fn execute_profile_with_inv(
             coop_ok += 1;
         } else {
             coop_failed += 1;
+            crate::log::error(&format!("ProfileClean cooperative release failed: {}", r.detail));
         }
     }
 
-    // 3) 内核区域清理（完全按场景勾选掩码执行）
-    let report = if plan.mask != 0 {
-        clean::perform_clean(plan.mask)
+    // 3) 内核区域清理（按场景勾选掩码执行；真实自动触发走 Auto 去重，其余一律 Manual 仅受非阻塞互斥）
+    let origin = if is_auto {
+        clean::CleanOrigin::Auto
     } else {
-        clean::CleanReport { steps: Vec::new() }
+        clean::CleanOrigin::Manual
     };
+    let report = if plan.mask != 0 {
+        clean::perform_clean_with(plan.mask, origin)
+    } else {
+        clean::CleanReport::default()
+    };
+    let (kernel_ok, kernel_skipped, kernel_failures, kernel_skip_reason, kernel_state_write_failed) =
+        summarize_kernel_report(&report);
+    if kernel_state_write_failed {
+        crate::log::error(
+            "Kernel clean executed but cross-session state write failed (kernel_state_write_failed=true)",
+        );
+    }
 
     let mem_after = crate::sysinfo::memory_info();
-    let after_used = mem_after.physical_memory.used_bytes;
-    let after_commit = mem_after.page_file.used_bytes;
-    let physical_freed_bytes = before_used.saturating_sub(after_used);
-    let system_commit_delta_bytes = after_commit as i64 - before_commit as i64;
+    let measured_after_used = mem_after.physical_memory.used_bytes;
+    let measured_after_commit = mem_after.page_file.used_bytes;
     let duration_ms = t0.elapsed().as_millis() as u64;
 
-    let trims_ok = trims.iter().filter(|t| t.ok).count() as u32;
-    let trims_failed = trims.iter().filter(|t| !t.ok).count() as u32;
-    let trimmed_pids: Vec<u32> = trims.iter().filter(|t| t.ok).map(|t| t.pid).collect();
-    let kernel_failures = report
-        .steps
-        .iter()
-        .filter(|s| !s.ok && s.status != STATUS_NOT_SUPPORTED)
-        .count() as u32;
-    let kernel_ok = report.steps.iter().filter(|s| s.ok).count() as u32;
-    let any_ok = trims_ok > 0 || coop_ok > 0 || kernel_ok > 0;
-    let any_fail = trims_failed > 0 || coop_failed > 0 || kernel_failures > 0;
-    let status = if !any_fail {
-        CleanStatus::Ok
-    } else if any_ok {
-        CleanStatus::Partial
-    } else {
-        CleanStatus::Failed
+    let tally = CleanTally {
+        trims_ok: trim_tally.ok,
+        trims_skipped: trim_tally.skipped,
+        trims_failed: trim_tally.failed,
+        coop_ok,
+        coop_failed,
+        kernel_ok,
+        kernel_skipped,
+        kernel_failures,
     };
-    let clean_ok = kernel_failures == 0 && coop_failed == 0 && !(trims_ok == 0 && trims_failed > 0);
+    let verdict = classify_clean_tally(&tally);
+    let clean_ok = verdict.ok;
+    let executed = verdict.executed;
+    // 全跳过/零实际动作：不申报物理释放/系统提交变化，也不写 LastClean/StatisticLastReduct
+    let (after_used, after_commit) = if executed {
+        (measured_after_used, measured_after_commit)
+    } else {
+        (before_used, before_commit)
+    };
+    let physical_freed_bytes = before_used.saturating_sub(after_used);
+    let system_commit_delta_bytes = after_commit as i64 - before_commit as i64;
 
     let now_s = unix_secs();
-    crate::config::set_i64("StatisticLastReduct", now_s);
-    set_last_clean(LastClean {
-        time_unix: now_s,
-        time_ms: unix_ms(),
-        mode: profile.id.as_str().to_string(),
-        reason: reason.to_string(),
-        ok: clean_ok,
-        freed_bytes: physical_freed_bytes,
-        before_used,
-        after_used,
-        duration_ms,
-        trims_ok,
-        trims_failed,
-        trimmed_pids,
-        cooperative_ok: coop_ok > 0,
-        kernel_failures,
-        elevated: true,
-    });
+    if executed {
+        // 只有真正发生过成功动作才刷新“实际清理时间”；全失败不冒充成功时间
+        if tally.actual_success() > 0 {
+            crate::config::set_i64("StatisticLastReduct", now_s);
+        }
+        set_last_clean(build_last_clean(
+            now_s,
+            unix_ms(),
+            profile.id.as_str(),
+            reason,
+            &tally,
+            &verdict,
+            trim_tally.ok_pids.clone(),
+            &trim_tally.details,
+            physical_freed_bytes,
+            before_used,
+            after_used,
+            duration_ms,
+            kernel_skip_reason.clone(),
+            kernel_state_write_failed,
+        ));
+    }
 
     if crate::config::get_bool("LogCleanResults", false) || is_auto {
         crate::log::info(&format!(
-            "ProfileClean profile={} reason={} ok={} phys_freed={} ws_reclaimed={} sys_commit_delta={} proc_commit_delta={} mask=0x{:02X} trims={}/{} coop={}/{} kernel_fail={} duration_ms={}",
+            "ProfileClean profile={} reason={} ok={} status={} executed={} phys_freed={} ws_reclaimed={} sys_commit_delta={} proc_commit_delta={} mask=0x{:02X} trims={}/{} trims_skipped={} trims_failed={} coop={}/{} kernel_ok={} kernel_skipped={} kernel_fail={} kernel_skip_reason={} kernel_state_write_failed={} duration_ms={}",
             profile.id.as_str(),
             reason,
             clean_ok,
+            verdict.status.as_str(),
+            executed,
             physical_freed_bytes,
-            ws_reclaimed_bytes,
+            trim_tally.ws_reclaimed_bytes,
             system_commit_delta_bytes,
-            target_commit_delta,
+            trim_tally.target_commit_delta,
             plan.mask,
-            trims_ok,
-            trims_ok + trims_failed,
+            tally.trims_ok,
+            tally.trims_ok + tally.trims_failed,
+            tally.trims_skipped,
+            tally.trims_failed,
             coop_ok,
             coop_ok + coop_failed,
+            kernel_ok,
+            kernel_skipped,
             kernel_failures,
+            kernel_skip_reason.as_deref().unwrap_or("none"),
+            kernel_state_write_failed,
             duration_ms,
         ));
     }
 
     out.ok = clean_ok;
-    out.executed = true;
+    out.executed = executed;
     out.no_op = false;
-    out.status = status;
+    out.status = verdict.status;
     out.physical_freed_bytes = physical_freed_bytes;
-    out.ws_reclaimed_bytes = ws_reclaimed_bytes;
+    out.ws_reclaimed_bytes = trim_tally.ws_reclaimed_bytes;
     out.system_commit_delta_bytes = system_commit_delta_bytes;
-    out.target_private_commit_delta_bytes = target_commit_delta;
-    out.page_fault_delta = page_fault_delta;
-    out.trims_ok = trims_ok;
-    out.trims_failed = trims_failed;
+    out.target_private_commit_delta_bytes = trim_tally.target_commit_delta;
+    out.page_fault_delta = trim_tally.page_fault_delta;
+    out.trims_ok = tally.trims_ok;
+    out.trims_skipped = tally.trims_skipped;
+    out.trims_failed = tally.trims_failed;
+    out.trim_details = trim_tally.details;
     out.coop_ok = coop_ok;
     out.coop_failed = coop_failed;
     out.kernel_ok = kernel_ok;
+    out.kernel_skipped = kernel_skipped;
+    out.kernel_skip_reason = kernel_skip_reason;
+    out.kernel_state_write_failed = kernel_state_write_failed;
     out.kernel_failures = kernel_failures;
     out.duration_ms = duration_ms;
     out
@@ -2772,6 +3217,11 @@ pub fn api_plan(req: &Value) -> Value {
         comfy_queue_busy,
         bounce_cooled,
         preview_caps: None,
+        denied_backoff: if mode == Mode::Auto {
+            denied_backoff_identities_at(Instant::now())
+        } else {
+            HashSet::new()
+        },
     };
     let plan = build_plan(&inv, &cfg, &rules, &opts);
     plan_to_json(&plan, &cfg, &rules)
@@ -2828,6 +3278,11 @@ fn api_clean_with_inv(req: &Value, cfg: &Config, inv: Arc<Inventory>) -> Value {
         comfy_queue_busy,
         bounce_cooled,
         preview_caps: None,
+        denied_backoff: if mode == Mode::Auto {
+            denied_backoff_identities_at(Instant::now())
+        } else {
+            HashSet::new()
+        },
     };
     let plan = build_plan(&inv, cfg, &rules, &opts);
 
@@ -2851,6 +3306,17 @@ fn api_clean_with_inv(req: &Value, cfg: &Config, inv: Arc<Inventory>) -> Value {
             "before_used": inv.physical_used_bytes,
             "after_used": inv.physical_used_bytes,
             "duration_ms": 0,
+            "trims_ok": 0,
+            "trims_skipped": 0,
+            "trims_failed": 0,
+            "trim_details": [],
+            "coop_ok": 0,
+            "coop_failed": 0,
+            "kernel_ok": 0,
+            "kernel_skipped": 0,
+            "kernel_failures": 0,
+            "kernel_skip_reason": null,
+            "kernel_state_write_failed": false,
             "kernel_steps": [],
             "trims": [],
             "cooperative": [],
@@ -2872,6 +3338,17 @@ fn api_clean_with_inv(req: &Value, cfg: &Config, inv: Arc<Inventory>) -> Value {
             "before_used": inv.physical_used_bytes,
             "after_used": inv.physical_used_bytes,
             "duration_ms": 0,
+            "trims_ok": 0,
+            "trims_skipped": 0,
+            "trims_failed": 0,
+            "trim_details": [],
+            "coop_ok": 0,
+            "coop_failed": 0,
+            "kernel_ok": 0,
+            "kernel_skipped": 0,
+            "kernel_failures": 0,
+            "kernel_skip_reason": null,
+            "kernel_state_write_failed": false,
             "kernel_steps": [],
             "trims": [],
             "cooperative": [],
@@ -2888,6 +3365,11 @@ fn api_clean_with_inv(req: &Value, cfg: &Config, inv: Arc<Inventory>) -> Value {
             "mode": mode.as_str(),
             "executed": false,
             "dry_run": false,
+            "trims_ok": 0,
+            "trims_skipped": 0,
+            "trims_failed": 0,
+            "trim_details": [],
+            "kernel_skipped": 0,
             "reason": "busy",
         });
     };
@@ -2898,40 +3380,25 @@ fn api_clean_with_inv(req: &Value, cfg: &Config, inv: Arc<Inventory>) -> Value {
     let before_commit = mem_before.page_file.used_bytes;
     let min_ws_bytes = cfg.min_trim_working_set_mb as u64 * 1024 * 1024;
     let max_safe_private_bytes = cfg.max_safe_private_ws_mb as u64 * 1024 * 1024;
+    let is_auto = mode == Mode::Auto;
 
-    // 1) 逐进程修剪（传入 name + creation_time 防 TOCTOU，共用同一阈值闸门）
+    // 1) 逐进程修剪（与本地入口共用 trim_request_for/apply_trim_result：三分类计数、真实回收量、有限退避）
     let mut trims: Vec<TrimResult> = Vec::new();
-    let mut ws_reclaimed_bytes = 0u64;
-    let mut target_commit_delta = 0i64;
-    let mut page_fault_delta = 0i64;
+    let mut trim_tally = TrimTally::default();
+    let trim_now = Instant::now();
     for item in &plan.items {
         if let Some(kind) = item.trim_kind {
-            let trim_req = TrimRequest {
-                pid: item.pid,
-                expected_name: Some(item.name.clone()),
-                expected_creation_time: Some(item.creation_time),
-                allow_private: kind == TrimKind::Full,
-                min_ws_bytes,
-                bypass_min_ws: item.bypass_min_ws,
-                shared_ratio_threshold: cfg.shared_ratio_threshold,
-                max_safe_private_ws_bytes: max_safe_private_bytes,
-            };
+            let trim_req = trim_request_for(item, kind, cfg, min_ws_bytes, max_safe_private_bytes);
             let tr = crate::trim::trim_process_with(&trim_req);
-            if tr.ok {
-                ws_reclaimed_bytes = ws_reclaimed_bytes
-                    .saturating_add(tr.ws_before.saturating_sub(tr.ws_after));
-                target_commit_delta = target_commit_delta
-                    .saturating_add(tr.private_commit_after as i64 - tr.private_commit_before as i64);
-                page_fault_delta = page_fault_delta
-                    .saturating_add(tr.page_faults_after as i64 - tr.page_faults_before as i64);
-                record_trimmed_for_bounce(item.pid, item.creation_time, tr.ws_before, tr.ws_after);
-            }
+            apply_trim_result(&tr, (item.pid, item.creation_time), is_auto, &mut trim_tally, trim_now);
             trims.push(tr);
         }
     }
 
     // 2) 协作释放：先验 /queue 空闲再 /free
     let mut cooperative: Vec<Value> = Vec::new();
+    let mut coop_ok = 0u32;
+    let mut coop_failed = 0u32;
     let mut coop_pids: Vec<u32> = plan
         .items
         .iter()
@@ -2947,6 +3414,11 @@ fn api_clean_with_inv(req: &Value, cfg: &Config, inv: Arc<Inventory>) -> Value {
     if !coop_pids.is_empty() {
         let r: ComfyFreeResult =
             crate::trim::comfy_free(&cfg.comfy_ui_url, COMFY_FREE_TIMEOUT_MS, coop_unload);
+        if r.ok {
+            coop_ok += 1;
+        } else {
+            coop_failed += 1;
+        }
         cooperative.push(json!({
             "target": "comfyui",
             "pids": coop_pids,
@@ -2957,8 +3429,17 @@ fn api_clean_with_inv(req: &Value, cfg: &Config, inv: Arc<Inventory>) -> Value {
         }));
     }
 
-    // 3) 内核清理最后执行
-    let report = clean::perform_clean(plan.mask);
+    // 3) 内核清理最后执行（API mode=auto 走 Auto 去重，其余 Manual 仅受非阻塞互斥）
+    let origin = if is_auto {
+        clean::CleanOrigin::Auto
+    } else {
+        clean::CleanOrigin::Manual
+    };
+    let report = if plan.mask != 0 {
+        clean::perform_clean_with(plan.mask, origin)
+    } else {
+        clean::CleanReport::default()
+    };
     let kernel_steps: Vec<Value> = report
         .steps
         .iter()
@@ -2968,15 +3449,21 @@ fn api_clean_with_inv(req: &Value, cfg: &Config, inv: Arc<Inventory>) -> Value {
                 "status": s.status as u32,
                 "status_hex": format!("0x{:08X}", s.status as u32),
                 "ok": s.ok,
+                "not_supported": s.is_not_supported(),
             })
         })
         .collect();
+    let (kernel_ok, kernel_skipped, kernel_failures, kernel_skip_reason, kernel_state_write_failed) =
+        summarize_kernel_report(&report);
+    if kernel_state_write_failed {
+        crate::log::error(
+            "AgentClean: kernel clean executed but cross-session state write failed (kernel_state_write_failed=true)",
+        );
+    }
 
     let mem_after = crate::sysinfo::memory_info();
-    let after_used = mem_after.physical_memory.used_bytes;
-    let after_commit = mem_after.page_file.used_bytes;
-    let freed_bytes = before_used.saturating_sub(after_used);
-    let system_commit_delta_bytes = after_commit as i64 - before_commit as i64;
+    let measured_after_used = mem_after.physical_memory.used_bytes;
+    let measured_after_commit = mem_after.page_file.used_bytes;
     let duration_ms = t0.elapsed().as_millis() as u64;
     let reason = if caller_reason.is_empty() {
         if mode == Mode::Auto { "auto".to_string() } else { "manual".to_string() }
@@ -2990,67 +3477,77 @@ fn api_clean_with_inv(req: &Value, cfg: &Config, inv: Arc<Inventory>) -> Value {
         .map(|s| json!({"pid": s.pid, "name": s.name, "reason": s.reason}))
         .collect();
 
-    let trims_ok = trims.iter().filter(|t| t.ok).count() as u32;
-    let trims_failed = trims.iter().filter(|t| !t.ok).count() as u32;
-    let trimmed_pids: Vec<u32> = trims.iter().filter(|t| t.ok).map(|t| t.pid).collect();
-    let cooperative_ok = cooperative
-        .iter()
-        .any(|c| c.get("ok").and_then(Value::as_bool).unwrap_or(false));
-    let kernel_failures = report
-        .steps
-        .iter()
-        .filter(|s| !s.ok && s.status != STATUS_NOT_SUPPORTED)
-        .count() as u32;
-    let kernel_ok = report.steps.iter().filter(|s| s.ok).count() as u32;
-    let coop_failed = cooperative
-        .iter()
-        .filter(|c| !c.get("ok").and_then(Value::as_bool).unwrap_or(false))
-        .count() as u32;
-    let any_ok = trims_ok > 0 || cooperative_ok || kernel_ok > 0;
-    let any_fail = trims_failed > 0 || coop_failed > 0 || kernel_failures > 0;
-    let status = if !any_fail {
-        CleanStatus::Ok
-    } else if any_ok {
-        CleanStatus::Partial
-    } else {
-        CleanStatus::Failed
-    };
-    let clean_ok = kernel_failures == 0 && !(trims_ok == 0 && trims_failed > 0);
-
-    let summary = LastClean {
-        time_unix: unix_secs(),
-        time_ms: unix_ms(),
-        mode: mode.as_str().to_string(),
-        reason: reason.clone(),
-        ok: clean_ok,
-        freed_bytes,
-        before_used,
-        after_used,
-        duration_ms,
-        trims_ok,
-        trims_failed,
-        trimmed_pids,
-        cooperative_ok,
+    let tally = CleanTally {
+        trims_ok: trim_tally.ok,
+        trims_skipped: trim_tally.skipped,
+        trims_failed: trim_tally.failed,
+        coop_ok,
+        coop_failed,
+        kernel_ok,
+        kernel_skipped,
         kernel_failures,
-        elevated: true,
     };
-    set_last_clean(summary);
+    let verdict = classify_clean_tally(&tally);
+    let clean_ok = verdict.ok;
+    let status = verdict.status;
+    let executed = verdict.executed;
+    // 全跳过/零实际动作：不申报物理释放/系统提交变化，不写 LastClean/StatisticLastReduct
+    let (after_used, after_commit) = if executed {
+        (measured_after_used, measured_after_commit)
+    } else {
+        (before_used, before_commit)
+    };
+    let freed_bytes = before_used.saturating_sub(after_used);
+    let system_commit_delta_bytes = after_commit as i64 - before_commit as i64;
+
+    if executed {
+        let now_s = unix_secs();
+        // 只有真正发生过成功动作才刷新“实际清理时间”；全失败不冒充成功时间
+        if tally.actual_success() > 0 {
+            crate::config::set_i64("StatisticLastReduct", now_s);
+        }
+        set_last_clean(build_last_clean(
+            now_s,
+            unix_ms(),
+            mode.as_str(),
+            &reason,
+            &tally,
+            &verdict,
+            trim_tally.ok_pids.clone(),
+            &trim_tally.details,
+            freed_bytes,
+            before_used,
+            after_used,
+            duration_ms,
+            kernel_skip_reason.clone(),
+            kernel_state_write_failed,
+        ));
+    }
 
     crate::log::info(&format!(
-        "AgentClean mode={} reason={} ok={} freed_bytes={} ws_reclaimed={} sys_commit_delta={} before_used={} after_used={} duration_ms={} trims_ok={} trims_failed={} cooperative_calls={} kernel_failures={}",
+        "AgentClean mode={} reason={} ok={} status={} executed={} freed_bytes={} ws_reclaimed={} sys_commit_delta={} before_used={} after_used={} duration_ms={} trims_ok={} trims_skipped={} trims_failed={} cooperative_calls={} coop_ok={} coop_failed={} kernel_ok={} kernel_skipped={} kernel_failures={} kernel_skip_reason={} kernel_state_write_failed={}",
         mode.as_str(),
         reason,
         clean_ok,
+        status.as_str(),
+        executed,
         freed_bytes,
-        ws_reclaimed_bytes,
+        trim_tally.ws_reclaimed_bytes,
         system_commit_delta_bytes,
         before_used,
         after_used,
         duration_ms,
-        trims_ok,
-        trims_failed,
+        tally.trims_ok,
+        tally.trims_skipped,
+        tally.trims_failed,
         cooperative.len(),
-        kernel_failures
+        coop_ok,
+        coop_failed,
+        kernel_ok,
+        kernel_skipped,
+        kernel_failures,
+        kernel_skip_reason.as_deref().unwrap_or("none"),
+        kernel_state_write_failed,
     ));
 
     json!({
@@ -3058,16 +3555,28 @@ fn api_clean_with_inv(req: &Value, cfg: &Config, inv: Arc<Inventory>) -> Value {
         "status": status.as_str(),
         "no_op": false,
         "mode": mode.as_str(),
-        "executed": true,
+        "executed": executed,
         "dry_run": false,
         "freed_bytes": freed_bytes,
-        "ws_reclaimed_bytes": ws_reclaimed_bytes,
+        "ws_reclaimed_bytes": trim_tally.ws_reclaimed_bytes,
         "system_commit_delta_bytes": system_commit_delta_bytes,
-        "target_private_commit_delta_bytes": target_commit_delta,
-        "page_fault_delta": page_fault_delta,
+        "target_private_commit_delta_bytes": trim_tally.target_commit_delta,
+        "page_fault_delta": trim_tally.page_fault_delta,
         "before_used": before_used,
         "after_used": after_used,
         "duration_ms": duration_ms,
+        "trims_ok": tally.trims_ok,
+        "trims_skipped": tally.trims_skipped,
+        "trims_failed": tally.trims_failed,
+        "trim_details": trim_tally.details,
+        "trimmed_pids": trim_tally.ok_pids,
+        "coop_ok": coop_ok,
+        "coop_failed": coop_failed,
+        "kernel_ok": kernel_ok,
+        "kernel_skipped": kernel_skipped,
+        "kernel_failures": kernel_failures,
+        "kernel_skip_reason": kernel_skip_reason,
+        "kernel_state_write_failed": kernel_state_write_failed,
         "kernel_steps": kernel_steps,
         "trims": trims,
         "cooperative": cooperative,
@@ -3138,6 +3647,20 @@ mod tests {
         }
     }
 
+    fn ctx<'a>(cfg: &'a Config, rules: &'a Rules) -> ClassifyCtx<'a> {
+        ClassifyCtx {
+            cfg,
+            rules,
+            foreground_pid: None,
+            fg_tree: HashSet::new(),
+            ai_busy_tree: HashSet::new(),
+            comfy_port_pid: None,
+            comfy_queue_busy: false,
+            self_pid: 999_999,
+            self_session: 1,
+        }
+    }
+
     fn inv_with(procs: Vec<ProcInfo>, physical_percent: f32) -> Inventory {
         Inventory {
             timestamp_ms: 0,
@@ -3172,6 +3695,7 @@ mod tests {
             comfy_queue_busy: false,
             bounce_cooled: HashSet::new(),
             preview_caps: None,
+            denied_backoff: HashSet::new(),
         }
     }
 
@@ -3270,28 +3794,34 @@ mod tests {
     }
 
     #[test]
-    fn precision_cmdline_and_exe_protection_allows_ordinary_dev_servers() {
-        let custom = Rules::from_file_text(
-            r#"{"version":1,"protect":[{"name":"node.exe","cmdline_contains":"mcp-host","reason":"MCP host"},{"exe_contains":"\\MyTools\\","reason":"workspace"}]}"#,
-        )
-        .unwrap();
+    fn precision_dsh_node_protection_allows_ordinary_node_dev_server() {
+        let rules = Rules::builtin();
         let cfg = Config { trim_allow_private: true, agent_allow_deep: true, ..Config::default() };
 
-        // 命中命令行关键词的宿主 node.exe → 受保护
-        let mut mcp_node = idle_shared(7101, "node.exe", 1500, 12);
-        mcp_node.cmdline = r#"node.exe C:\Tools\mcp-host\server.js"#.into();
-        // 普通前端开发服务器 node.exe → 不误锁
+        // DSH 宿主 node.exe → 受保护
+        let mut dsh_node = idle_shared(7101, "node.exe", 1500, 12);
+        dsh_node.cmdline = r#"node.exe C:\Tools\.dsh\server.js"#.into();
+        // 无法读命令行的 node.exe → 保守保护
+        let unknown_node = idle_shared(7102, "node.exe", 500, 12);
+        // 普通非 DSH 开发服务器 node.exe → 不再一刀切锁死
         let mut dev_node = idle_shared(7103, "node.exe", 200, 80);
-        dev_node.cmdline = r#"node.exe C:\Projects\vite-dev.js"#.into();
-        // 命中 exe_contains 路径前缀的工具进程 → 受保护
+        dev_node.cmdline = r#"node.exe D:\tmp\vite-dev.js"#.into();
+
+        let inv = inv_with(vec![dsh_node, unknown_node, dev_node], 50.0);
+        let c = build_classify_ctx(&inv, &cfg, &rules, 999_999, 1, None, false);
+        assert_eq!(classify(&inv.processes[0], &c).class, ProcClass::Protected);
+        assert_eq!(classify(&inv.processes[1], &c).class, ProcClass::Protected);
+        assert_eq!(classify(&inv.processes[2], &c).class, ProcClass::Idle);
+
+        // 用户 rules.json 的 protect 支持 exe_contains
+        let custom = Rules::from_file_text(
+            r#"{"version":1,"protect":[{"exe_contains":"\\MyTools\\","reason":"workspace"}]}"#,
+        )
+        .unwrap();
         let mut app = idle_shared(7104, "tool.exe", 100, 80);
         app.exe = r#"C:\MyTools\tool.exe"#.into();
-
-        let inv = inv_with(vec![mcp_node, dev_node, app], 50.0);
-        let c = build_classify_ctx(&inv, &cfg, &custom, 999_999, 1, None, false);
-        assert_eq!(classify(&inv.processes[0], &c).class, ProcClass::Protected);
-        assert_eq!(classify(&inv.processes[1], &c).class, ProcClass::Idle);
-        assert_eq!(classify(&inv.processes[2], &c).class, ProcClass::Protected);
+        let c2 = ctx(&cfg, &custom);
+        assert_eq!(classify(&app, &c2).class, ProcClass::Protected);
     }
 
     #[test]
@@ -3403,33 +3933,33 @@ mod tests {
         let cfg = Config::default();
         let rules = Rules::builtin();
 
-        // 1) 主流本地大模型 / 绘图 / 语音引擎（含 Brilliance/Radiance 与 Strata/PolyStrata）均识别为 AI 并保护权重与 EcoQoS
-        let mut llama_busy = idle_shared(9001, "llama-server.exe", 4096, 95);
-        llama_busy.cpu_percent = 12.0;
-        llama_busy.idle_seconds = 0;
-        let ollama_idle = idle_shared(9002, "ollama_llama_server.exe", 2048, 95);
-        let kobold_idle = idle_shared(9003, "koboldcpp.exe", 2048, 95);
+        // 1) 本机 Brilliance / Strata / PolyStrata / KVMem / GPT-SoVITS / MaidWhisper 及主流引擎均识别为 AI 并保护权重与 EcoQoS
+        let mut radiance = idle_shared(9001, "radiance.exe", 4096, 95);
+        radiance.cpu_percent = 12.0;
+        radiance.idle_seconds = 0;
         let radiance_idle = idle_shared(9011, "radiance.exe", 8192, 95);
         let brl_desktop = idle_shared(9012, "Brilliance Desktop.exe", 256, 85);
+        let strata_idle = idle_shared(9002, "strata-vision-hip.exe", 2048, 95);
         let strata_poly_idle = idle_shared(9013, "strata-poly.exe", 4096, 95);
         let mut strata_py_idle = idle_shared(9014, "python.exe", 1024, 30);
         strata_py_idle.cmdline =
             r#"C:\AI\Strata\python.exe -m serve.server --engine strata --config runtime.json"#.into();
+        let kvmem_idle = idle_shared(9003, "llama-kvmem-server.exe", 2048, 95);
         let mut sovits = idle_shared(9004, "python.exe", 512, 85);
-        sovits.cmdline = r#"C:\AI\GPT-SoVITS\runtime\python.exe api_v2.py"#.into();
+        sovits.cmdline = r#"E:\AI\GPT-SoVITS\runtime\python.exe api_v2.py"#.into();
         sovits.cpu_percent = 8.0;
         sovits.idle_seconds = 0;
         let lmstudio = idle_shared(9005, "LM Studio.exe", 512, 85);
 
         let inv_ai = inv_with(
             vec![
-                llama_busy,
-                ollama_idle,
-                kobold_idle,
+                radiance,
                 radiance_idle,
                 brl_desktop,
+                strata_idle,
                 strata_poly_idle,
                 strata_py_idle,
+                kvmem_idle,
                 sovits,
                 lmstudio,
             ],
@@ -3446,7 +3976,8 @@ mod tests {
         assert_eq!(classify(&inv_ai.processes[7], &c_ai).class, ProcClass::AiBusy);
         assert_eq!(classify(&inv_ai.processes[8], &c_ai).class, ProcClass::AiIdle);
 
-        for idx in [0usize, 1, 2, 3, 5, 6] {
+        // 常驻 Brilliance/Strata 模型宿主即使处于 AiIdle 也自动豁免 EcoQoS 节能节流
+        for idx in [0usize, 1, 3, 4, 5, 6] {
             let p = &inv_ai.processes[idx];
             let cls = classify(p, &c_ai);
             assert!(
@@ -3456,15 +3987,16 @@ mod tests {
             );
         }
 
+        // 即使在极限/Deep + 私有页修剪下（allow_ai_weight_trim=false），Brilliance 与 Strata 权重仍免修剪
         let cfg_extreme = Config { trim_allow_private: true, ..Config::default() };
         let plan_ai = build_plan(&inv_ai, &cfg_extreme, &rules, &opts(Mode::Deep));
-        for protected_pid in [9002u32, 9003, 9011, 9013, 9014] {
+        for protected_pid in [9011u32, 9002, 9013, 9014, 9003] {
             assert!(
                 plan_ai
                     .skipped
                     .iter()
                     .any(|s| s.pid == protected_pid && s.reason == "ai_mmap_model_protected"),
-                "PID {protected_pid} 闲置时也应走模型权重免修剪保护"
+                "PID {protected_pid} 闲置时必须受 ai_mmap_model_protected 保护免修剪"
             );
             assert!(
                 !plan_ai.items.iter().any(|it| it.pid == protected_pid),
@@ -3480,7 +4012,7 @@ mod tests {
             idle_shared(9104, "Sunshine.exe", 200, 90),
             idle_shared(9105, "obs64.exe", 400, 90),
             idle_shared(9106, "verge-mihomo.exe", 120, 90),
-            idle_shared(9107, "magpie.exe", 100, 90),
+            idle_shared(9107, "dsh-cua-windows.exe", 100, 90),
             idle_shared(9108, "SogouCloud.exe", 100, 90),
         ];
         let inv_g = inv_with(guarded, 50.0);
@@ -3497,21 +4029,21 @@ mod tests {
         assert!(plan_g.items.is_empty(), "受保护进程在 Deep 下也绝不可被修剪");
     }
 
-    /// 跨模块回归：覆盖独立策略解耦、AI 权重与活跃树保护、预览冻结与回涨冷却。
+    /// 跨模块验收回归：覆盖独立审计报告全部 P1/P2 核心条目。
     #[test]
-    fn acceptance_decoupled_deep_ai_protection_preview_and_bounce() {
+    fn audit_acceptance_decoupled_deep_ai_protection_preview_and_bounce() {
         let rules = Rules::builtin();
 
-        // 1) Standard + 私有页修剪开启（不需要 Deep！）→ 私有主导空闲软件进入候选，同时 mmap AI 权重仍受保护
+        // 1) Standard + 私有页修剪开启（不需要 Deep！）→ 私有主导空闲软件进入候选，同时 mmap AI 权重仍受保护（P1-03 + Deep 解绑）
         let cfg_priv = Config {
             trim_allow_private: true,
             allow_ai_weight_trim: false,
             ..Config::default()
         };
         let qq_priv = idle_shared(9201, "QQ.exe", 300, 15); // 私有占比 85%
-        let llama_idle = idle_shared(9202, "llama-server.exe", 4096, 95); // 空闲 mmap 大模型
-        let sd_idle = idle_shared(9203, "sd-server.exe", 2048, 95);
-        let inv1 = inv_with(vec![qq_priv.clone(), llama_idle, sd_idle], 70.0);
+        let radiance_idle = idle_shared(9202, "radiance.exe", 4096, 95); // 空闲 mmap 大模型
+        let strata_idle = idle_shared(9203, "strata.exe", 2048, 95);
+        let inv1 = inv_with(vec![qq_priv.clone(), radiance_idle, strata_idle], 70.0);
         let plan1 = build_plan(&inv1, &cfg_priv, &rules, &opts(Mode::Standard));
         assert!(plan1.allow_private, "Standard 开启私有页修剪不再要求 Deep");
         assert_eq!(plan1.items.len(), 1);
@@ -3520,7 +4052,7 @@ mod tests {
         assert_eq!(
             plan1.skipped.iter().filter(|s| s.reason == "ai_mmap_model_protected").count(),
             2,
-            "开启私有页修剪绝不可解除 llama-server/sd-server 的 AI 权重保护"
+            "开启私有页修剪绝不可解除 Brilliance/Strata 的 AI 权重保护"
         );
 
         // 2) 深度修改页掩码开启 + 私有页关闭 → 可单独执行修改页列表清理，且私有进程仍跳过
@@ -3536,12 +4068,12 @@ mod tests {
         assert!(!plan_mod.allow_private);
         assert!(plan_mod.items.is_empty());
 
-        // 3) AI 子进程即便自身也命中 AI 画像且表面空闲，只要父进程 AiBusy 仍必须继承 AiBusy；
-        //    且 ComfyUI /queue 忙碌标志在规划阶段即把 ComfyUI 标为 AiBusy
-        let mut ai_parent = idle_shared(9301, "llama-server.exe", 4096, 90);
+        // 3) P1-05：AI 子进程即便自身也命中 AI 画像且表面空闲，只要父进程 AiBusy 仍必须继承 AiBusy；
+        //    且 ComfyUI /queue 忙碌标志在规划阶段即把 ComfyUI 标为 AiBusy（阻止先修剪后检查！）
+        let mut ai_parent = idle_shared(9301, "radiance.exe", 4096, 90);
         ai_parent.io_active = true; // 低 CPU (<3%) 但 GPU/IOCTL 活跃
         ai_parent.cpu_percent = 0.5;
-        let mut ai_child = idle_shared(9302, "llama-cli.exe", 512, 90);
+        let mut ai_child = idle_shared(9302, "rad-drafter.exe", 512, 90);
         ai_child.ppid = 9301;
         let mut comfy = idle_shared(9303, "python.exe", 400, 90);
         comfy.cmdline = "python.exe main.py --port 8188".into();
@@ -3563,7 +4095,7 @@ mod tests {
         assert_eq!(plan_ai.items[0].name, "bloat.exe", "无关闲置程序仍被清理，AI 父/子/ComfyUI 全部受保护");
         assert_eq!(plan_ai.protected.by_class.get("AiBusy").copied().unwrap_or(0), 3);
 
-        // 4) 强类型 PlanSnapshot 与 JSON 100% 同源，且 preview_caps 阻止悄悄新增未预览对象
+        // 4) P1-01 & P1-02：强类型 PlanSnapshot 与 JSON 100% 同源，且 allowed_pids 阻止悄悄新增未预览对象
         let snap = plan_to_snapshot(&prof_mod_only, &plan_ai);
         assert_eq!(snap.candidates.len(), 1);
         assert_eq!(snap.candidates[0].ws_bytes, 200 * 1024 * 1024);
@@ -3578,14 +4110,14 @@ mod tests {
         assert_eq!(plan_narrow.items.len(), 1);
         assert_eq!(plan_narrow.items[0].pid, 9304, "执行绝不悄悄纳入未预览的新进程");
 
-        // 5) 回涨学习冷却跳过刚回涨的进程
+        // 5) P3 #5：回涨学习冷却跳过刚回涨的进程
         let mut o_bounce = opts(Mode::Standard);
         o_bounce.bounce_cooled = HashSet::from([(9304, 1000 + 9304)]);
         let plan_bounce = build_plan(&inv_with(vec![inv_ai.processes[3].clone()], 70.0), &Config::default(), &rules, &o_bounce);
         assert!(plan_bounce.items.is_empty());
         assert!(plan_bounce.skipped.iter().any(|s| s.reason == "bounce_back_cooldown"));
 
-        // 6) 极限场景开启 0xFF 全局工作集清空且要求 AI 保护时：
+        // 6) 二轮 P1-02：极限场景开启 0xFF 全局工作集清空且要求 AI 保护时：
         //    - 手动清理完整保留 0xFF（自主可选），但 PlanSnapshot 如实标记 global_ws_bypasses_protection = true；
         //    - 无人值守自动清理在 ai_protect_enable=true 时自动剥离 0x01（保留 0xFE 全部 7 项与逐进程修剪），关闭 AI 保护时保留 0xFF。
         let mut prof_conflict = CleanProfile::default_for(crate::profiles::ProfileId::Extreme);
@@ -3607,12 +4139,12 @@ mod tests {
         );
     }
 
-    /// 定时自动清理门控与退避回归：
+    /// 三轮审计 P1-01 回归 #1/#2/#3：
     /// 1) 仅开启定时清理（关闭水位）不得返回 `smart_clean_disabled`；
     /// 2) 水位+定时同开、内存低于水位但间隔已到，不得返回 `below_threshold`；
     /// 3) 定时清理因 `ai_busy` 跳过后，30s 退避窗生效，绝不每秒空转。
     #[test]
-    fn timed_auto_clean_bypasses_threshold_and_applies_skip_backoff() {
+    fn v032_timed_auto_clean_bypasses_threshold_and_applies_skip_backoff() {
         let rules = Rules::builtin();
         let bloat = idle_shared(9401, "bloat.exe", 200, 85);
 
@@ -3663,7 +4195,7 @@ mod tests {
         assert_eq!(plan_th.auto_skip_reason.as_deref(), Some("auto_skipped:below_threshold"));
 
         // #3：定时触发遇 ai_busy_blocks_auto 跳过后，必须产生 30s 退避窗，窗内每 1s 不重复触发
-        let mut ai_busy = idle_shared(9402, "llama-server.exe", 2048, 90);
+        let mut ai_busy = idle_shared(9402, "radiance.exe", 2048, 90);
         ai_busy.cpu_percent = 25.0;
         ai_busy.idle_seconds = 0;
         let mut o3 = opts(Mode::Auto);
@@ -3700,6 +4232,7 @@ mod tests {
         );
     }
 
+    /// 三轮审计 P2-04 & P1-02 回归 #5：
     /// 预览后执行实行动作级冻结：
     /// - 预览中为 `SharedDominant` 的进程，在执行前私有占比变化后绝不升级为 `Full`；
     /// - 预览中未授权修剪的进程（仅协作）绝不新增修剪；
@@ -3772,7 +4305,7 @@ mod tests {
         assert!(!plan_exec.items[0].cooperative_unload_models);
     }
 
-    /// 后台托盘模式轻量回涨探测：
+    /// 三轮审计 P2-05 回归 #10：
     /// 后台托盘模式（无主窗口、无自动清理、无节能全机扫描）下，已修剪进程在 20 秒内回涨至 >=75% 时，
     /// 轻量定向探针立刻触发冷却，并让后续 `build_plan` 跳过该进程。
     #[test]
@@ -3815,7 +4348,7 @@ mod tests {
         bounce_map().lock().unwrap_or_else(|e| e.into_inner()).remove(&(pid, ct));
     }
 
-    /// 诚实空操作终态：
+    /// 三轮审计 P2-06 回归 #11：
     /// 内核掩码为 0 且无任何候选进程时，`plan_is_noop` 返回 true；
     /// 并且存在任一内核区域或任一候选进程时返回 false。
     #[test]
@@ -3845,5 +4378,693 @@ mod tests {
         let cfg_trim = Config { idle_trim_enable: true, ..cfg };
         let plan_p = build_plan(&inv_with(vec![idle_shared(9701, "x.exe", 100, 90)], 50.0), &cfg_trim, &rules, &o_proc);
         assert!(!plan_is_noop(&plan_p));
+    }
+
+    // -----------------------------------------------------------------------
+    // MemTide 修剪判定 / 诊断 / 有限退避 回归（全部合成数据，不触碰真实进程或系统缓存）
+    // -----------------------------------------------------------------------
+
+    /// 串行化共享全局退避表的合成时钟用例：避免并行线程用未来时钟清理/改写其它用例的条目。
+    static DENIED_BACKOFF_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn synth_trim(
+        pid: u32,
+        name: &str,
+        outcome: TrimOutcome,
+        mode: &str,
+        stage: &'static str,
+    ) -> TrimResult {
+        TrimResult {
+            pid,
+            name: name.to_string(),
+            ok: outcome == TrimOutcome::Success,
+            outcome,
+            stage,
+            mode: mode.to_string(),
+            ..TrimResult::default()
+        }
+    }
+
+    #[test]
+    fn trim_three_way_tally_and_detail_lines_are_exhaustive() {
+        let now = Instant::now();
+        let mut tally = TrimTally::default();
+        let ok = TrimResult {
+            ws_before: Some(120 * 1024 * 1024),
+            ws_after: Some(20 * 1024 * 1024),
+            private_commit_before: Some(90 * 1024 * 1024),
+            private_commit_after: Some(50 * 1024 * 1024),
+            page_faults_before: Some(10),
+            page_faults_after: Some(16),
+            win32_code: Some(0),
+            detail: "ok.exe (PID 1) · 会话 1 · 成功：EmptyWorkingSet 返回成功 · Win32=0 · 工作集 120.00 MB→20.00 MB".into(),
+            ..synth_trim(1, "ok.exe", TrimOutcome::Success, "shared_dominant", "done")
+        };
+        let skipped = TrimResult {
+            ws_before: Some(200 * 1024 * 1024),
+            detail: "cap.exe (PID 2) · 会话 1 · 策略跳过：私有工作集超过安全上限（70.00 MB > 64.00 MB，阶段 gate） · Win32=— · 工作集 200.00 MB→未知".into(),
+            ..synth_trim(2, "cap.exe", TrimOutcome::Skipped, "skipped_private_cap", "gate")
+        };
+        let mut denied = synth_trim(3, "denied.exe", TrimOutcome::Failed, "denied", "open");
+        denied.open_errors = vec![5, 5];
+        denied.win32_code = Some(5);
+        denied.detail = "denied.exe (PID 3) · 会话 1 · 失败：打开进程句柄被拒绝（阶段 open） · Win32=5（重试 Win32=5） · 工作集 未知→未知".into();
+        assert!(denied.is_permission_denied());
+        assert!(!skipped.is_permission_denied());
+
+        apply_trim_result(&ok, (1, 1001), false, &mut tally, now);
+        apply_trim_result(&skipped, (2, 1002), false, &mut tally, now);
+        apply_trim_result(&denied, (3, 1003), false, &mut tally, now);
+
+        assert_eq!((tally.ok, tally.skipped, tally.failed), (1, 1, 1), "拒绝访问绝不能混成跳过");
+        assert_eq!(tally.ok_pids, vec![1]);
+        assert_eq!(tally.details.len(), (tally.ok + tally.skipped + tally.failed) as usize);
+        assert_eq!(tally.ws_reclaimed_bytes, 100 * 1024 * 1024);
+        assert_eq!(tally.target_commit_delta, -40 * 1024 * 1024);
+        assert_eq!(tally.page_fault_delta, 6);
+        // 手动清理的权限拒绝不建立自动退避
+        assert!(!denied_backoff_identities_at(now).contains(&(3, 1003)));
+        // 清理回涨观察（ok 项 100MiB 落差已记录，避免污染其它用例）
+        bounce_map().lock().unwrap_or_else(|e| e.into_inner()).remove(&(1, 1001));
+    }
+
+    #[test]
+    fn post_trim_sampling_failure_never_inflates_reclaim_or_enters_bounce_watch() {
+        let now = Instant::now();
+        let identity = (424_242u32, 424_242_000u64);
+        bounce_map().lock().unwrap_or_else(|e| e.into_inner()).remove(&identity);
+        let mut tally = TrimTally::default();
+        // 成功返回但修剪后采样失败：ws_after/commit_after/page_faults_after 全为 None
+        let unknown_after = TrimResult {
+            ws_before: Some(300 * 1024 * 1024),
+            ws_after: None,
+            private_commit_before: Some(200 * 1024 * 1024),
+            private_commit_after: None,
+            page_faults_before: Some(100),
+            page_faults_after: None,
+            sample_after_error: Some(6),
+            win32_code: Some(0),
+            detail: "unknown.exe (PID 424242) · 会话 1 · 成功：EmptyWorkingSet 返回成功，但修剪后采样失败（Win32=6，回收量未知） · Win32=0 · 工作集 300.00 MB→未知".into(),
+            ..synth_trim(424_242, "unknown.exe", TrimOutcome::Success, "shared_dominant", "sample_after")
+        };
+        apply_trim_result(&unknown_after, identity, false, &mut tally, now);
+        assert_eq!(tally.ok, 1, "EmptyWorkingSet 已返回成功，仍计成功");
+        assert_eq!(tally.ws_reclaimed_bytes, 0, "后采样失败不得把 ws_after 当 0 虚报回收量");
+        assert_eq!(tally.target_commit_delta, 0);
+        assert_eq!(tally.page_fault_delta, 0);
+        assert!(
+            !bounce_map().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&identity),
+            "后采样未知的成功项不得加入回涨观察"
+        );
+
+        // 对照：前后采样都已知且落差 >= 16MiB → 计入回收量并进入回涨观察
+        let known = TrimResult {
+            ws_before: Some(300 * 1024 * 1024),
+            ws_after: Some(100 * 1024 * 1024),
+            ..synth_trim(424_243, "known.exe", TrimOutcome::Success, "shared_dominant", "done")
+        };
+        let known_id = (424_243u32, 424_243_000u64);
+        bounce_map().lock().unwrap_or_else(|e| e.into_inner()).remove(&known_id);
+        apply_trim_result(&known, known_id, false, &mut tally, now);
+        assert_eq!(tally.ws_reclaimed_bytes, 200 * 1024 * 1024);
+        assert!(bounce_map().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&known_id));
+        bounce_map().lock().unwrap_or_else(|e| e.into_inner()).remove(&known_id);
+    }
+
+    #[test]
+    fn planning_pass_then_private_cap_at_execution_is_skip_not_failure() {
+        // 合成反例：规划时 120MiB / 共享 80 / 私有 40 → 通过安全闸门成为 SharedDominant 候选
+        let mb = 1024 * 1024u64;
+        let mut p = idle_shared(880_001, "capdemo.exe", 120, 66);
+        p.ws_bytes = 120 * mb;
+        p.shared_ws_bytes = 80 * mb;
+        p.private_ws_bytes = 40 * mb;
+        let cfg = Config { trim_allow_private: false, ..Config::default() };
+        let plan = build_plan(&inv_with(vec![p], 50.0), &cfg, &Rules::builtin(), &opts(Mode::Standard));
+        assert_eq!(plan.items.len(), 1, "规划期应通过共享闸门");
+        assert_eq!(plan.items[0].trim_kind, Some(TrimKind::SharedDominant));
+
+        // 执行时刻：工作集 200MiB / 共享 130 / 私有 70 → 共享占比仍 >= 60%，但私有 70 > 64 触发私有页上限
+        assert_eq!(shared_gate_allows(120 * mb, 80 * mb, 40 * mb, 60, 64 * mb), Ok(()));
+        assert_eq!(
+            shared_gate_allows(200 * mb, 130 * mb, 70 * mb, 60, 64 * mb),
+            Err("skipped_private_cap")
+        );
+        let skipped = TrimResult {
+            ws_before: Some(200 * mb),
+            ws_after: None,
+            detail: "capdemo.exe (PID 880001) · 会话 1 · 策略跳过：私有工作集超过安全上限（70.00 MB > 64.00 MB，阶段 gate） · Win32=— · 工作集 200.00 MB→未知".into(),
+            ..synth_trim(880_001, "capdemo.exe", TrimOutcome::Skipped, "skipped_private_cap", "gate")
+        };
+        let mut tally = TrimTally::default();
+        apply_trim_result(&skipped, (880_001, 1000 + 880_001), false, &mut tally, Instant::now());
+        assert_eq!((tally.ok, tally.skipped, tally.failed), (0, 1, 0), "执行期私有页上限属策略跳过，不是失败");
+        assert_eq!(tally.ws_reclaimed_bytes, 0);
+        assert_eq!(tally.details.len(), 1);
+        assert!(tally.details[0].contains("策略跳过") && tally.details[0].contains("→未知"));
+    }
+
+    #[test]
+    fn auto_clean_permission_denied_backoff_is_identity_scoped_and_manual_unrestricted() {
+        let _guard = DENIED_BACKOFF_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let id = (881_001u32, 881_001_111u64);
+        clear_trim_denied(id);
+        assert_eq!(
+            (1..=7).map(denied_backoff_secs).collect::<Vec<_>>(),
+            vec![60, 120, 240, 480, 900, 900, 900],
+            "有限退避：60s 起步指数增长、封顶 15 分钟"
+        );
+
+        // 合成“打开句柄两次均被拒绝（5/5）”的真实失败结果：自动清理才建立退避，且计失败不计跳过
+        let mut denied = synth_trim(881_001, "denied.exe", TrimOutcome::Failed, "denied", "open");
+        denied.open_errors = vec![5, 5];
+        denied.win32_code = Some(5);
+        denied.detail = "denied.exe (PID 881001) · 会话 1 · 失败：打开进程句柄被拒绝（ERROR_ACCESS_DENIED，两次权限尝试均失败，阶段 open） · Win32=5（重试 Win32=5） · 工作集 未知→未知".into();
+        assert!(denied.is_permission_denied());
+        let mut tally = TrimTally::default();
+        apply_trim_result(&denied, id, true, &mut tally, now);
+        assert_eq!((tally.ok, tally.skipped, tally.failed), (0, 0, 1));
+        // 窗内拦截；到期放行重试（历史保留供下一次被拒升级——升级序列见
+        // auto_clean_denied_backoff_escalates_across_real_scheduling_retries）
+        let mid_window = denied_backoff_identities_at(now + Duration::from_secs(59));
+        assert!(mid_window.contains(&id));
+        let after_expiry = denied_backoff_identities_at(now + Duration::from_secs(60));
+        assert!(!after_expiry.contains(&id), "到期放行重试");
+
+        // PID 复用：同一 PID 的新进程（不同 creation_time）不命中旧身份的退避
+        let reused = (id.0, id.1 + 777);
+        assert!(!mid_window.contains(&reused), "PID 复用不得误伤新身份");
+
+        // 自动清理规划期按身份排除（规划排除，不计执行期 trims_skipped），到期/新身份可再次入列
+        let mut p = idle_shared(id.0, "denied.exe", 128, 90);
+        p.creation_time = id.1;
+        let auto_cfg = Config { smart_clean_enable: true, autoreduct_value: 85, ..Config::default() };
+        let mut o = opts(Mode::Auto);
+        o.denied_backoff = mid_window.clone();
+        let plan = build_plan(&inv_with(vec![p.clone()], 95.0), &auto_cfg, &Rules::builtin(), &o);
+        assert!(plan.items.is_empty(), "退避窗内自动清理不再重试该身份");
+        assert!(plan.skipped.iter().any(|s| s.pid == id.0 && s.reason == "trim_denied_backoff"));
+        // 手动入口的 opts.denied_backoff 恒为空 → 不受退避限制
+        let plan_manual = build_plan(&inv_with(vec![p.clone()], 50.0), &Config::default(), &Rules::builtin(), &opts(Mode::Standard));
+        assert_eq!(plan_manual.items.len(), 1, "手动清理不受自动退避限制");
+        // PID 被复用（新 creation_time）→ 不误伤
+        let mut reused_proc = p.clone();
+        reused_proc.creation_time = reused.1;
+        let plan_reused = build_plan(&inv_with(vec![reused_proc], 95.0), &auto_cfg, &Rules::builtin(), &o);
+        assert_eq!(plan_reused.items.len(), 1, "同 PID 新身份不命中旧退避");
+        // 到期后同一身份重新进入候选
+        o.denied_backoff = after_expiry.clone();
+        let plan_expired = build_plan(&inv_with(vec![p], 95.0), &auto_cfg, &Rules::builtin(), &o);
+        assert_eq!(plan_expired.items.len(), 1, "退避到期自动恢复重试");
+
+        // 手动清理即使真的被拒也不建立退避（手动不受限、不建不退）
+        let manual_id = (881_003u32, 881_003_333u64);
+        clear_trim_denied(manual_id);
+        let mut manual_denied = synth_trim(manual_id.0, "manual.exe", TrimOutcome::Failed, "denied", "open");
+        manual_denied.open_errors = vec![5, 5];
+        manual_denied.win32_code = Some(5);
+        let mut tm = TrimTally::default();
+        apply_trim_result(&manual_denied, manual_id, false, &mut tm, now);
+        assert_eq!(tm.failed, 1);
+        assert!(!denied_backoff_identities_at(now).contains(&manual_id), "手动清理不建立自动退避");
+
+        // 非权限失败（如查询失败，即使 Win32 码为 5）不得进入权限退避
+        let query_fail = TrimResult {
+            win32_code: Some(5),
+            ..synth_trim(881_002, "q.exe", TrimOutcome::Failed, "denied", "query")
+        };
+        assert!(!query_fail.is_permission_denied());
+        let mut t2 = TrimTally::default();
+        apply_trim_result(&query_fail, (881_002, 5), true, &mut t2, now);
+        assert!(!denied_backoff_identities_at(now).contains(&(881_002, 5)));
+
+        // 成功会清除该身份的旧退避与历史
+        let mut ok_res = synth_trim(id.0, "denied.exe", TrimOutcome::Success, "shared_dominant", "done");
+        ok_res.ws_before = Some(100);
+        ok_res.ws_after = Some(90);
+        apply_trim_result(&ok_res, id, true, &mut tally, now);
+        assert!(!denied_backoff_identities_at(now).contains(&id), "成功后清除退避");
+        clear_trim_denied(id);
+        clear_trim_denied(reused);
+        clear_trim_denied(manual_id);
+    }
+
+    #[test]
+    fn identity_unverifiable_is_planning_exclusion_not_execution_skip() {
+        let mut p = idle_shared(882_001, "noidentity.exe", 128, 90);
+        p.creation_time = 0; // 采样时读不到创建时间 → 身份不可核实
+        let plan = build_plan(&inv_with(vec![p], 50.0), &Config::default(), &Rules::builtin(), &opts(Mode::Standard));
+        assert!(plan.items.is_empty(), "身份不可核实绝不进入执行阶段");
+        assert!(plan.skipped.iter().any(|s| s.pid == 882_001 && s.reason == "identity_unverifiable"));
+        // 规划排除不计入执行期三分类（不是 trims_skipped 也不是 trims_failed）
+        let tally = TrimTally::default();
+        assert_eq!((tally.ok, tally.skipped, tally.failed), (0, 0, 0));
+    }
+
+    #[test]
+    fn clean_tally_classifies_all_skip_mixed_and_failures_consistently() {
+        // 全跳过（执行期策略/安全跳过 + 内核闸门/版本门控跳过）：不是成功也不是失败，不执行落账
+        let all_skip = CleanTally { trims_skipped: 2, kernel_skipped: 3, ..CleanTally::default() };
+        let v = classify_clean_tally(&all_skip);
+        assert!(!v.ok && v.status == CleanStatus::Skipped && !v.executed, "全跳过不得报成功: {v:?}");
+        // 仅内核跳过（如自动 StateUnavailable / 去重窗 RecentlyCleaned）
+        let kernel_skip = CleanTally { kernel_skipped: 5, ..CleanTally::default() };
+        let v = classify_clean_tally(&kernel_skip);
+        assert_eq!((v.ok, v.status, v.executed), (false, CleanStatus::Skipped, false));
+        // 混合成功 + 跳过：真实成功成立，跳过不拖成失败
+        let mixed_ok_skip = CleanTally { trims_ok: 1, trims_skipped: 1, kernel_ok: 5, kernel_skipped: 1, ..CleanTally::default() };
+        let v = classify_clean_tally(&mixed_ok_skip);
+        assert_eq!((v.ok, v.status, v.executed), (true, CleanStatus::Ok, true));
+        // 混合成功 + 真实失败 → Partial，ok=false（不隐藏真实失败）
+        let mixed_fail = CleanTally { trims_ok: 1, trims_failed: 1, kernel_ok: 6, ..CleanTally::default() };
+        let v = classify_clean_tally(&mixed_fail);
+        assert_eq!((v.ok, v.status, v.executed), (false, CleanStatus::Partial, true));
+        // 全部真实失败 → Failed
+        let all_fail = CleanTally { trims_failed: 2, kernel_failures: 1, ..CleanTally::default() };
+        let v = classify_clean_tally(&all_fail);
+        assert_eq!((v.ok, v.status, v.executed), (false, CleanStatus::Failed, true));
+        // 协作失败同样计入真实失败（两个入口同口径）
+        let coop_only_fail = CleanTally { coop_failed: 1, kernel_ok: 2, ..CleanTally::default() };
+        let v = classify_clean_tally(&coop_only_fail);
+        assert_eq!((v.ok, v.status), (false, CleanStatus::Partial), "有内核成功但协作失败 → Partial");
+        let coop_fail_all = CleanTally { coop_failed: 1, ..CleanTally::default() };
+        assert_eq!(classify_clean_tally(&coop_fail_all).status, CleanStatus::Failed);
+        let trim_ok_coop_fail = CleanTally { trims_ok: 1, coop_failed: 1, ..CleanTally::default() };
+        let v = classify_clean_tally(&trim_ok_coop_fail);
+        assert_eq!((v.ok, v.status, v.executed), (false, CleanStatus::Partial, true), "协作失败必须使 ok=false");
+        // 全跳过 + 真实失败 → 仍为 Failed（失败不被跳过掩盖）
+        let skip_and_fail = CleanTally { trims_skipped: 3, trims_failed: 1, kernel_skipped: 2, ..CleanTally::default() };
+        let v = classify_clean_tally(&skip_and_fail);
+        assert_eq!((v.ok, v.status, v.executed), (false, CleanStatus::Failed, true));
+        // 零动作（无成功/无失败/无跳过）→ Skipped/ok=false/未执行
+        let zero = classify_clean_tally(&CleanTally::default());
+        assert_eq!((zero.ok, zero.status, zero.executed), (false, CleanStatus::Skipped, false));
+    }
+
+    #[test]
+    fn kernel_report_summary_counts_gate_skip_and_unsupported_separately() {
+        // 闸门跳过（如跨会话 StateUnavailable）：steps 为空、skipped_regions = 区域数、原因显式
+        let gate = clean::CleanReport {
+            skipped_regions: 3,
+            skip_reason: Some(clean::KernelSkipReason::StateUnavailable),
+            ..clean::CleanReport::default()
+        };
+        let (ok, skipped, failures, reason, write_failed) = summarize_kernel_report(&gate);
+        assert_eq!((ok, skipped, failures), (0, 3, 0), "闸门跳过不计成功也不计失败");
+        assert_eq!(reason.as_deref(), Some("state_unavailable"));
+        assert!(!write_failed);
+
+        // 版本门控不支持（STATUS_NOT_SUPPORTED）计跳过；真实失败计失败；成功计成功；互不重复
+        let mixed = clean::CleanReport {
+            steps: vec![
+                clean::StepResult { region: clean::Region::SystemFileCache, status: 0, ok: true },
+                clean::StepResult { region: clean::Region::RegistryCache, status: clean::STATUS_NOT_SUPPORTED, ok: false },
+                clean::StepResult { region: clean::Region::StandbyList, status: 0xC000_0022u32 as i32, ok: false },
+            ],
+            ..clean::CleanReport::default()
+        };
+        let (ok, skipped, failures, reason, write_failed) = summarize_kernel_report(&mixed);
+        assert_eq!((ok, skipped, failures), (1, 1, 1));
+        assert_eq!(reason, None, "版本门控跳过没有协调原因");
+        assert!(write_failed, "有成功步骤但未写共享状态 → 告警标记");
+
+        // 去重窗跳过（RecentlyCleaned）：原因显式、steps 为空、不计失败
+        let dedup = clean::CleanReport {
+            steps: vec![],
+            skipped_regions: 2,
+            skip_reason: Some(clean::KernelSkipReason::RecentlyCleaned),
+            ..clean::CleanReport::default()
+        };
+        let (_, skipped, failures, reason, _) = summarize_kernel_report(&dedup);
+        assert_eq!((skipped, failures), (2, 0));
+        assert_eq!(reason.as_deref(), Some("recently_cleaned"));
+    }
+
+    #[test]
+    fn last_clean_is_built_from_same_tally_as_outcome() {
+        let tally = CleanTally { trims_ok: 1, trims_skipped: 1, trims_failed: 1, coop_ok: 1, coop_failed: 1, kernel_ok: 6, kernel_skipped: 2, kernel_failures: 1 };
+        let verdict = classify_clean_tally(&tally);
+        assert_eq!((verdict.ok, verdict.status, verdict.executed), (false, CleanStatus::Partial, true));
+        let details = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(details.len(), (tally.trims_ok + tally.trims_skipped + tally.trims_failed) as usize);
+        let lc = build_last_clean(
+            1234,
+            5678,
+            "game",
+            "auto_interval",
+            &tally,
+            &verdict,
+            vec![101],
+            &details,
+            4096,
+            8192,
+            4096,
+            77,
+            Some("state_unavailable".into()),
+            true,
+        );
+        assert!(!lc.ok);
+        assert_eq!(lc.status, "partial");
+        assert_eq!((lc.trims_ok, lc.trims_skipped, lc.trims_failed), (1, 1, 1));
+        assert_eq!(lc.trim_details, details);
+        assert_eq!(lc.trimmed_pids, vec![101]);
+        assert!(lc.cooperative_ok && lc.coop_ok == 1 && lc.coop_failed == 1);
+        assert_eq!((lc.kernel_ok, lc.kernel_skipped, lc.kernel_failures), (6, 2, 1));
+        assert_eq!(lc.kernel_skip_reason.as_deref(), Some("state_unavailable"));
+        assert!(lc.kernel_state_write_failed);
+        // 同一份 LastClean 序列化给 /v1/status 的 last_clean，字段与 out 同源
+        let v = serde_json::to_value(&lc).unwrap();
+        assert_eq!(v["trims_skipped"], json!(1));
+        assert_eq!(v["trim_details"].as_array().map(|a| a.len()), Some(3));
+        assert_eq!(v["kernel_skipped"], json!(2));
+        assert_eq!(v["kernel_skip_reason"], json!("state_unavailable"));
+        assert_eq!(v["status"], json!("partial"));
+        assert_eq!(v["ok"], json!(false));
+
+        // 全跳过不落账：verdict.executed=false（两个入口据此跳过 set_last_clean / StatisticLastReduct）
+        let skip_verdict = classify_clean_tally(&CleanTally { trims_skipped: 3, kernel_skipped: 2, ..CleanTally::default() });
+        assert!(!skip_verdict.executed && !skip_verdict.ok && skip_verdict.status == CleanStatus::Skipped);
+    }
+
+    /// 返修反例（真实调度路径）：自动任务只有在退避到期后才会再次尝试；
+    /// 到期查询必须“放行重试”但保留连续拒绝历史，再次被拒后才能按 60→120→240→480→900 升级并封顶。
+    /// 合成时钟：查询 denied_backoff_identities_at → build_plan 放行 → apply_trim_result 真实归并“再次被拒”。
+    #[test]
+    fn auto_clean_denied_backoff_escalates_across_real_scheduling_retries() {
+        let _guard = DENIED_BACKOFF_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = Instant::now();
+        let id = (883_001u32, 883_001_777u64);
+        let other_b = (883_002u32, 883_002_777u64);
+        let other_c = (883_003u32, 883_003_777u64);
+        for k in [id, other_b, other_c] {
+            clear_trim_denied(k);
+        }
+        let mut p = idle_shared(id.0, "denied.exe", 128, 90);
+        p.creation_time = id.1;
+        let auto_cfg = Config { smart_clean_enable: true, autoreduct_value: 85, ..Config::default() };
+        let denied_result = {
+            let mut d = synth_trim(id.0, "denied.exe", TrimOutcome::Failed, "denied", "open");
+            d.open_errors = vec![5, 5];
+            d.win32_code = Some(5);
+            d.detail = "denied.exe (PID 883001) · 会话 1 · 失败：打开进程句柄被拒绝（ERROR_ACCESS_DENIED，两次权限尝试均失败，阶段 open） · Win32=5（重试 Win32=5） · 工作集 未知→未知".into();
+            d
+        };
+        let other_denied = |pid: u32| {
+            let mut d = synth_trim(pid, "other.exe", TrimOutcome::Failed, "denied", "open");
+            d.open_errors = vec![5, 5];
+            d.win32_code = Some(5);
+            d.detail = "other.exe · 失败：打开进程句柄被拒绝（阶段 open） · Win32=5（重试 Win32=5） · 工作集 未知→未知".into();
+            d
+        };
+        // 真实调度：plan_opts_for_profile 对自动清理调用 denied_backoff_identities_at(now)，结果喂给 build_plan
+        let plan_for = |blocked: &HashSet<(u32, u64)>| {
+            let mut o = opts(Mode::Auto);
+            o.denied_backoff = blocked.clone();
+            build_plan(&inv_with(vec![p.clone()], 95.0), &auto_cfg, &Rules::builtin(), &o)
+        };
+        // 真实执行归并：被拒结果经 apply_trim_result(is_auto=true) 进入退避记录（不直接调记录函数）
+        let auto_attempt_denied_at = |t: Instant, who: (u32, u64), res: &TrimResult| {
+            let mut tally = TrimTally::default();
+            apply_trim_result(res, who, true, &mut tally, t);
+            assert_eq!((tally.ok, tally.skipped, tally.failed), (0, 0, 1));
+        };
+
+        // 第 1 次被拒 → 60s
+        let mut last_denied = base;
+        auto_attempt_denied_at(last_denied, id, &denied_result);
+
+        // 期望的退避序列：60 → 120 → 240 → 480 → 900 → 900（封顶）
+        let expected = [60u64, 120, 240, 480, 900, 900];
+        for (round, &secs) in expected.iter().enumerate() {
+            // 窗内（起始与末秒）：仍被拦截，且规划期被排除（规划排除，不计执行期 trims_skipped）
+            for probe in [1u64, secs - 1] {
+                let blocked = denied_backoff_identities_at(last_denied + Duration::from_secs(probe));
+                assert!(blocked.contains(&id), "第 {} 轮：退避窗 {}s 内第 {}s 应仍拦截", round + 1, secs, probe);
+                let plan = plan_for(&blocked);
+                assert!(plan.items.is_empty(), "第 {} 轮：退避窗内不应进入执行", round + 1);
+                assert!(plan.skipped.iter().any(|s| s.pid == id.0 && s.reason == "trim_denied_backoff"));
+            }
+            // 中途其他目标也被拒绝并写入退避（不得清掉/重置本目标历史）
+            if round == 0 {
+                auto_attempt_denied_at(last_denied + Duration::from_secs(30), other_b, &other_denied(other_b.0));
+                auto_attempt_denied_at(last_denied + Duration::from_secs(45), other_c, &other_denied(other_c.0));
+                assert!(denied_backoff_identities_at(last_denied + Duration::from_secs(50)).contains(&other_b));
+            }
+            // 到期：真实查询必须放行重试（不再拦截），规划也放行
+            let retry_at = last_denied + Duration::from_secs(secs);
+            let blocked = denied_backoff_identities_at(retry_at);
+            assert!(!blocked.contains(&id), "第 {} 轮：{}s 到期应放行重试", round + 1, secs);
+            let plan = plan_for(&blocked);
+            assert_eq!(plan.items.len(), 1, "第 {} 轮：到期后自动任务应重新纳入候选", round + 1);
+            assert_eq!(plan.items[0].pid, id.0);
+            // 到期后自动任务真的再试一次 → 再次被拒 → 走真实归并记录
+            auto_attempt_denied_at(retry_at, id, &denied_result);
+            last_denied = retry_at;
+            // 下一次退避必须按序列升级（旧版在到期查询时删除历史 → 每次都从 60s 重来）
+            if let Some(&next_secs) = expected.get(round + 1) {
+                let next_blocked = denied_backoff_identities_at(last_denied + Duration::from_secs(next_secs - 1));
+                assert!(
+                    next_blocked.contains(&id),
+                    "第 {} 次连续拒绝后应退避 {}s，但第 {}s 已不拦截（旧版到期查询删除历史 → 从 60s 重来）",
+                    round + 2, next_secs, next_secs - 1
+                );
+            } else {
+                // 封顶验证：第 7 次拒绝后仍为 900s（窗内拦截、到期放行）
+                assert!(denied_backoff_identities_at(last_denied + Duration::from_secs(899)).contains(&id));
+                assert!(!denied_backoff_identities_at(last_denied + Duration::from_secs(900)).contains(&id));
+            }
+        }
+        // 手动入口不受退避限制：即使当前仍在拦截窗内，手动规划 opts.denied_backoff 恒为空
+        let manual = build_plan(&inv_with(vec![p.clone()], 50.0), &Config::default(), &Rules::builtin(), &opts(Mode::Standard));
+        assert_eq!(manual.items.len(), 1, "手动清理不受自动退避限制");
+        // 成功会清除历史：下一次被拒从 60s 重新开始
+        let mut ok_res = synth_trim(id.0, "denied.exe", TrimOutcome::Success, "shared_dominant", "done");
+        ok_res.ws_before = Some(100);
+        ok_res.ws_after = Some(90);
+        let mut tally = TrimTally::default();
+        apply_trim_result(&ok_res, id, true, &mut tally, last_denied);
+        assert!(!denied_backoff_identities_at(last_denied).contains(&id), "成功后清除退避与历史");
+        auto_attempt_denied_at(last_denied, id, &denied_result);
+        assert!(denied_backoff_identities_at(last_denied + Duration::from_secs(59)).contains(&id));
+        assert!(!denied_backoff_identities_at(last_denied + Duration::from_secs(60)).contains(&id), "成功后重新从 60s 起步");
+        for k in [id, other_b, other_c] {
+            clear_trim_denied(k);
+        }
+    }
+
+    /// 合成“打开句柄两次均被拒绝（5/5）”的真实失败结果（供退避历史/容量用例走 apply_trim_result 真实归并）。
+    fn synth_denied(pid: u32) -> TrimResult {
+        let mut d = synth_trim(pid, "denied.exe", TrimOutcome::Failed, "denied", "open");
+        d.open_errors = vec![5, 5];
+        d.win32_code = Some(5);
+        d.detail = "denied.exe · 失败：打开进程句柄被拒绝（阶段 open） · Win32=5（重试 Win32=5） · 工作集 未知→未知".into();
+        d
+    }
+
+    /// 历史保留与清理：到期只放行重试、不删历史；TTL-1 仍保留（再次被拒升级），TTL 整点才清理；
+    /// 中途写入其它目标不得清掉/重置已有历史；清理过期条目不得误删较新历史。
+    #[test]
+    fn denied_backoff_history_is_retained_across_expiry_then_cleaned_after_ttl() {
+        let _guard = DENIED_BACKOFF_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(TRIM_DENIED_HISTORY_TTL_SECS);
+        assert!(
+            TRIM_DENIED_HISTORY_TTL_SECS > TRIM_DENIED_BACKOFF_MAX_SECS,
+            "历史保留期须长于退避上限，到期重试再次被拒时才能升级"
+        );
+        let x = (884_001u32, 884_001_111u64); // 保留期边界：TTL-1 时历史仍在 → 升级
+        let y = (884_002u32, 884_002_222u64); // TTL 整点：历史被清理 → 从 60s 重来
+        let z = (884_003u32, 884_003_333u64); // 先被拒，后过期清理（不误伤他人）
+        let w = (884_004u32, 884_004_444u64); // 中途写入的其它目标：历史较新，清理 z 时不受影响
+        for k in [x, y, z, w] {
+            clear_trim_denied(k);
+        }
+
+        // t0：x/y/z 各被拒一次（60s 窗），经真实归并 apply_trim_result(is_auto=true) 记录
+        for k in [x, y, z] {
+            let mut tally = TrimTally::default();
+            apply_trim_result(&synth_denied(k.0), k, true, &mut tally, t0);
+            assert_eq!((tally.ok, tally.skipped, tally.failed), (0, 0, 1));
+        }
+        // 到期查询：放行重试但不删历史（直接看内部表仍在）
+        assert!(!denied_backoff_identities_at(t0 + Duration::from_secs(60)).contains(&x));
+        {
+            let map = trim_denied_map().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(map.contains_key(&x), "到期查询不得删除仍在保留期内的历史");
+        }
+        // 中途写入其它目标（t0+1000s），不得清掉/重置 x/y/z 的历史
+        let mut tw = TrimTally::default();
+        apply_trim_result(&synth_denied(w.0), w, true, &mut tw, t0 + Duration::from_secs(1000));
+        assert!(denied_backoff_identities_at(t0 + Duration::from_secs(1059)).contains(&w));
+        {
+            let map = trim_denied_map().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(map.contains_key(&x) && map.contains_key(&y) && map.contains_key(&z),
+                "写入其它目标不得清掉已有历史");
+            assert_eq!(map.get(&x).map(|e| e.denials), Some(1), "其它目标写入不得重置已有连续拒绝次数");
+        }
+
+        // 保留期边界 TTL-1：x 的历史仍在 → 再次被拒升级为 120s
+        let x_retry = t0 + ttl - Duration::from_secs(1);
+        assert!(!denied_backoff_identities_at(x_retry).contains(&x));
+        let mut tx = TrimTally::default();
+        apply_trim_result(&synth_denied(884_001), x, true, &mut tx, x_retry);
+        assert!(
+            denied_backoff_identities_at(x_retry + Duration::from_secs(119)).contains(&x),
+            "保留期内（TTL-1）历史仍在 → 应升级为 120s"
+        );
+        assert!(!denied_backoff_identities_at(x_retry + Duration::from_secs(120)).contains(&x));
+
+        // TTL 整点：y、z 的历史到期被清理；w（较新）与 x（刚续拒）保留
+        let at_ttl = t0 + ttl;
+        assert!(!denied_backoff_identities_at(at_ttl).contains(&y));
+        {
+            let map = trim_denied_map().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!map.contains_key(&y), "超过保留期的 y 历史应被清理");
+            assert!(!map.contains_key(&z), "超过保留期的 z 历史应被清理");
+            assert!(map.contains_key(&w), "中途写入的 w 历史较新，清理过期条目时不得误删");
+            assert!(map.contains_key(&x), "x 刚在 TTL-1 重新被拒，历史最新，不得误删");
+        }
+        let mut ty = TrimTally::default();
+        apply_trim_result(&synth_denied(884_002), y, true, &mut ty, at_ttl);
+        assert!(denied_backoff_identities_at(at_ttl + Duration::from_secs(59)).contains(&y));
+        assert!(
+            !denied_backoff_identities_at(at_ttl + Duration::from_secs(60)).contains(&y),
+            "历史到期清理后从 60s 重新起步"
+        );
+        // w 历史保留 → 在 t0+TTL 再次被拒升级为 120s
+        let mut tw2 = TrimTally::default();
+        apply_trim_result(&synth_denied(884_004), w, true, &mut tw2, at_ttl);
+        assert!(
+            denied_backoff_identities_at(at_ttl + Duration::from_secs(119)).contains(&w),
+            "未过期的 w 历史应保留并升级为 120s"
+        );
+        assert!(!denied_backoff_identities_at(at_ttl + Duration::from_secs(120)).contains(&w));
+        for k in [x, y, z, w] {
+            clear_trim_denied(k);
+        }
+    }
+
+    /// 历史表容量上限：局部表用与全局同一组纯函数（trim_denied_record / trim_denied_blocked），
+    /// 覆盖“当前拦截”与“历史保留”分离：只淘汰当前不拦截且历史最旧的条目，活跃条目不淘汰。
+    #[test]
+    fn denied_backoff_history_capacity_is_bounded_and_keeps_active_entries() {
+        let mut book: HashMap<(u32, u64), DeniedBackoffEntry> = HashMap::new();
+        let base = Instant::now();
+        let max = TRIM_DENIED_HISTORY_MAX_ENTRIES;
+        let n = max + 20;
+        // 依次写入 n 个不同目标（彼此隔离，写入时刻递增 1s）：超过上限时只淘汰“已到期且历史最旧”的条目
+        for i in 0..n {
+            trim_denied_record(
+                &mut book,
+                (885_000 + i as u32, 885_000 + i as u64),
+                base + Duration::from_secs(i as u64),
+            );
+        }
+        assert!(book.len() <= max, "历史表必须有界: len={} max={}", book.len(), max);
+        let oldest = (885_000u32, 885_000u64);
+        assert!(!book.contains_key(&oldest), "最旧的过期历史应被容量淘汰");
+        // 仍在退避窗内的活跃条目不可被容量淘汰
+        let active = (886_000u32, 886_000_000u64);
+        let now2 = base + Duration::from_secs(n as u64 + 1);
+        trim_denied_record(&mut book, active, now2);
+        assert!(book.len() <= max);
+        assert!(
+            trim_denied_blocked(&mut book, now2 + Duration::from_secs(59)).contains(&active),
+            "正在拦截的活跃条目不得被容量淘汰"
+        );
+        // 被淘汰的旧目标：历史重置 → 再次被拒从 60s 起步
+        trim_denied_record(&mut book, oldest, now2);
+        assert!(trim_denied_blocked(&mut book, now2 + Duration::from_secs(59)).contains(&oldest));
+        assert!(
+            !trim_denied_blocked(&mut book, now2 + Duration::from_secs(60)).contains(&oldest),
+            "被容量淘汰的目标重新从 60s 起步"
+        );
+        // 未被淘汰的较新历史（仍在该表内且未过 TTL）→ 再次被拒升级为 120s
+        let kept = (885_200u32, 885_200u64);
+        assert!(book.contains_key(&kept), "较新的历史不应被淘汰");
+        trim_denied_record(&mut book, kept, now2);
+        assert!(
+            trim_denied_blocked(&mut book, now2 + Duration::from_secs(119)).contains(&kept),
+            "保留的历史应使退避升级为 120s"
+        );
+        assert!(!trim_denied_blocked(&mut book, now2 + Duration::from_secs(120)).contains(&kept));
+        assert!(book.len() <= max);
+        // TTL 清理同样作用于局部表：全部条目历史保留期过后，一次查询即清空（有界且可清空）
+        let far = now2 + Duration::from_secs(TRIM_DENIED_HISTORY_TTL_SECS + 120);
+        let _ = trim_denied_blocked(&mut book, far);
+        assert!(book.is_empty(), "历史保留期过后应全部清理，表有界可清空");
+    }
+
+    /// 第二轮返修反例：同一时刻写入 max+1 个不同身份，全部处于拦截中（可淘汰集为空）。
+    /// 总容量已满且全活跃时必须拒绝收录新增身份：不得突破上限、不得抹除已有活跃记录；
+    /// 已存在身份仍可更新；本次真实失败统计不受影响；有可淘汰历史时仍按旧策略腾位。
+    #[test]
+    fn denied_backoff_full_active_table_refuses_new_identity_without_evicting() {
+        let _guard = DENIED_BACKOFF_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut book: HashMap<(u32, u64), DeniedBackoffEntry> = HashMap::new();
+        let base = Instant::now();
+        let max = TRIM_DENIED_HISTORY_MAX_ENTRIES;
+        let id = |i: usize| (887_000u32 + i as u32, 887_000_000u64 + i as u64);
+        // 同一时刻写入 max 个不同身份 → 全部 retry_after = base+60s，全部活跃
+        for i in 0..max {
+            trim_denied_record(&mut book, id(i), base);
+        }
+        assert_eq!(book.len(), max);
+        let blocked_at = base + Duration::from_secs(59);
+        assert_eq!(
+            trim_denied_blocked(&mut book, blocked_at).len(),
+            max,
+            "全部 {} 个身份都应处于拦截中",
+            max
+        );
+        // 第 max+1 个新身份（同一时刻，全部活跃 → 可淘汰集为空）：必须拒绝收录，不得超限、不得抹除活跃记录
+        let newcomer = id(max);
+        trim_denied_record(&mut book, newcomer, base);
+        assert!(book.len() <= max, "全活跃满容量时不得突破上限: len={} max={}", book.len(), max);
+        assert!(!book.contains_key(&newcomer), "全活跃满容量时应拒绝收录新身份");
+        assert_eq!(trim_denied_blocked(&mut book, blocked_at).len(), max, "已有活跃记录不得被抹除");
+        for i in 0..max {
+            assert!(book.contains_key(&id(i)), "既有活跃身份 {} 不得被淘汰", i);
+        }
+        // 拒绝收录退避不得影响“本次真实失败统计”：仍计 failed，明细照常记录
+        let mut tally = TrimTally::default();
+        apply_trim_result(&synth_denied(newcomer.0), newcomer, true, &mut tally, base);
+        assert_eq!((tally.ok, tally.skipped, tally.failed), (0, 0, 1), "拒绝收录退避不得改变真实失败统计");
+        assert_eq!(tally.details.len(), 1);
+        assert!(!book.contains_key(&newcomer), "统计已计失败，但退避表仍不得超限收录");
+        // 已存在身份在全活跃满容量时仍可更新：再次被拒 → 120s（原退避序列不受影响）
+        let existing = id(0);
+        trim_denied_record(&mut book, existing, base);
+        assert!(
+            trim_denied_blocked(&mut book, base + Duration::from_secs(119)).contains(&existing),
+            "已存在身份满容量时仍可升级为 120s"
+        );
+        assert!(!trim_denied_blocked(&mut book, base + Duration::from_secs(120)).contains(&existing));
+        assert!(book.len() <= max);
+        // 到期后腾位：base+60s 时其余条目 retry_after<=now 成为可淘汰历史 → 新身份可收录，只淘汰到期最旧历史
+        let after_expiry = base + Duration::from_secs(60);
+        let newcomer2 = id(max + 1);
+        trim_denied_record(&mut book, newcomer2, after_expiry);
+        assert_eq!(book.len(), max, "到期腾位后新身份应收录且总数不超限");
+        assert!(book.contains_key(&newcomer2), "到期后出现可淘汰历史，应允许新身份收录");
+        assert!(book.contains_key(&existing), "仍在拦截中的身份（120s 窗内）不得被淘汰");
+        // 原退避序列不变（全新局部表，沿“到期放行 → 再次被拒”调度路径）：60→120→240→480→900→900 封顶
+        let mut seq: HashMap<(u32, u64), DeniedBackoffEntry> = HashMap::new();
+        let fresh = (888_001u32, 888_001_000u64);
+        let mut t = base;
+        for (round, secs) in [60u64, 120, 240, 480, 900, 900].iter().enumerate() {
+            trim_denied_record(&mut seq, fresh, t);
+            assert!(
+                trim_denied_blocked(&mut seq, t + Duration::from_secs(secs - 1)).contains(&fresh),
+                "round {round}: 应在 {secs}s 内拦截"
+            );
+            assert!(
+                !trim_denied_blocked(&mut seq, t + Duration::from_secs(*secs)).contains(&fresh),
+                "round {round}: 到期 {secs}s 应放行重试"
+            );
+            t += Duration::from_secs(*secs); // 到期后才再次被拒（真实调度节奏）
+        }
+        assert_eq!(seq.len(), 1, "同一身份沿调度重试只保留一条历史，不因续拒新增条目");
     }
 }

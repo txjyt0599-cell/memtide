@@ -649,4 +649,56 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn reset_profile_restores_only_target_from_its_own_builtin_default_and_is_repeatable() {
+        let mut store = ProfileStore::default();
+        store.active = ProfileId::AiWork;
+        for id in ProfileId::ALL {
+            let p = store.get_mut(id).unwrap();
+            p.kernel_mask = 0;
+            p.idle_trim_enable = false;
+            p.trim_allow_private = true;
+            p.cooperative_unload_models = true;
+            p.allow_ai_weight_trim = true;
+            p.ai_protect_enable = false;
+            p.auto_threshold_percent = 97;
+            p.auto_interval_minutes = 7;
+        }
+        for target in ProfileId::ALL {
+            assert_ne!(store.get(target), &CleanProfile::default_for(target));
+        }
+
+        for target in ProfileId::ALL {
+            let before = store.clone();
+            store.reset_profile(target);
+            assert_eq!(
+                store.get(target),
+                &CleanProfile::default_for(target),
+                "恢复 {target:?} 必须命中它自己的内置默认源"
+            );
+            assert_eq!(store.get(target).id, target, "恢复后场景标识不得串档");
+            assert_eq!(store.active, before.active, "恢复不得改变活跃选择");
+            for other in ProfileId::ALL.into_iter().filter(|id| *id != target) {
+                assert_eq!(
+                    store.get(other),
+                    before.get(other),
+                    "恢复 {target:?} 不得改动 {other:?}"
+                );
+            }
+            let once = store.clone();
+            store.reset_profile(target);
+            assert_eq!(store, once, "重复恢复必须幂等");
+        }
+
+        for id in ProfileId::ALL {
+            let d = CleanProfile::default_for(id);
+            assert_eq!(d.id, id);
+            assert!(d.ai_protect_enable && !d.allow_ai_weight_trim, "内置默认必须保留 AI 权重保护");
+        }
+        assert_ne!(
+            CleanProfile::default_for(ProfileId::Daily).kernel_mask,
+            CleanProfile::default_for(ProfileId::Extreme).kernel_mask
+        );
+    }
 }

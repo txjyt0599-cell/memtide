@@ -543,49 +543,68 @@ fn render_main_page(
         });
 
     // 4b) 轻量守护快捷入口（本地 DNS 广告过滤 / 轻量 Hosts + 桌面弹窗守护）
+    // 与主窗底栏/守护抽屉共用同一派生：弹窗已启用时也必须暴露 DNS 失败，不拿旧拦截数亮绿。
     let g = &snap.guard;
-    let domain_active = g.hosts_enabled || g.dns_running;
-    let (guard_sub, guard_dot, guard_pulse) = match (g.popup_enabled, domain_active) {
-        (true, true) => {
-            if g.domain_engine == crate::guard::hosts::DomainGuardEngine::LocalDns {
-                (
-                    format!("DNS 拦 {} · 弹窗 {}", g.dns_blocked_total, g.popup_blocked_total),
-                    t.success,
-                    true,
-                )
-            } else {
-                (
-                    format!("弹窗 {} · {} 域", g.popup_blocked_total, g.hosts_active_domains),
-                    t.success,
-                    true,
-                )
-            }
-        }
-        (true, false) => (
-            format!("弹窗{} · 命中 {}", g.popup_mode.label(), g.popup_hits_total),
-            if g.popup_mode == crate::guard::popup::PopupGuardMode::Observe {
-                t.warning
-            } else {
-                t.success
-            },
-            true,
-        ),
-        (false, true) => {
-            if g.domain_engine == crate::guard::hosts::DomainGuardEngine::LocalDns {
-                if g.dns_running {
-                    (
-                        format!("DNS 拦 {} · 今日 {}", g.dns_blocked_total, g.dns_blocked_today),
-                        t.success,
-                        true,
-                    )
+    let ds = super::guard_drawer::domain_guard_status(g);
+    let (guard_sub, guard_dot, guard_pulse) = if g.popup_enabled {
+        match ds.kind {
+            super::guard_drawer::DomainDisplayKind::DnsTakeover => (
+                format!("DNS 拦 {} · 弹窗 {}", g.dns_blocked_total, g.popup_blocked_total),
+                t.success,
+                true,
+            ),
+            super::guard_drawer::DomainDisplayKind::DnsListening => (
+                format!("仅监听 · 弹窗 {}", g.popup_blocked_total),
+                t.accent,
+                true,
+            ),
+            super::guard_drawer::DomainDisplayKind::HostsActive => (
+                format!("弹窗 {} · {} 域", g.popup_blocked_total, g.hosts_active_domains),
+                t.success,
+                true,
+            ),
+            super::guard_drawer::DomainDisplayKind::Disabled => (
+                format!("弹窗{} · 命中 {}", g.popup_mode.label(), g.popup_hits_total),
+                if g.popup_mode == crate::guard::popup::PopupGuardMode::Observe {
+                    t.warning
                 } else {
-                    ("DNS 待启动".to_string(), t.warning, false)
-                }
-            } else {
-                (format!("Hosts 生效 {} 域", g.hosts_active_domains), t.success, false)
-            }
+                    t.success
+                },
+                true,
+            ),
+            // 新配置失败但旧服务仍在运行：托盘宽度允许明确写出两者，不隐藏故障也不冒充新配置生效。
+            super::guard_drawer::DomainDisplayKind::DnsFailedOldRunning => (
+                "新配置失败 · 旧配置运行".to_string(),
+                ds.level.color(&t),
+                false,
+            ),
+            // 待启动/启动中/停止中/故障/待恢复/Hosts 异常：短签明确显示，绝不为绿。
+            _ => (ds.short.clone(), ds.level.color(&t), false),
         }
-        (false, false) => ("未开启 · DNS/弹窗守护".to_string(), t.muted_foreground, false),
+    } else {
+        match ds.kind {
+            super::guard_drawer::DomainDisplayKind::DnsTakeover => (
+                format!("DNS 拦 {} · 今日 {}", g.dns_blocked_total, g.dns_blocked_today),
+                t.success,
+                true,
+            ),
+            super::guard_drawer::DomainDisplayKind::DnsListening => (
+                format!("仅监听 :{} · 拦 {}", g.dns_listen_port, g.dns_blocked_total),
+                t.accent,
+                true,
+            ),
+            super::guard_drawer::DomainDisplayKind::HostsActive => (
+                format!("Hosts 生效 {} 域", g.hosts_active_domains),
+                t.success,
+                false,
+            ),
+            super::guard_drawer::DomainDisplayKind::DnsFailedOldRunning => (
+                "新配置失败 · 旧配置运行".to_string(),
+                ds.level.color(&t),
+                false,
+            ),
+            _ => (ds.short.clone(), ds.level.color(&t), false),
+        }
     };
     if nav_row(
         ui,

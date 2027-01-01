@@ -3,7 +3,7 @@
 //! 设计原则：
 //! - **默认关闭 + 默认「仅观察记录」**：绝不在用户不知情时乱关窗口；
 //! - **零轮询开销**：关闭时阻塞在 Condvar（0 钩子 / 0 唤醒）；开启时由内核按 `EVENT_OBJECT_SHOW` 唤醒 `GetMessageW`；
-//! - **硬保护防误杀**：系统外壳、输入法、UAC/文件框、主流 AI 推理引擎、反作弊、代理工具与用户白名单永不触碰；
+//! - **硬保护防误杀**：系统外壳、输入法、UAC/文件框、DSH/AGY、AI 推理引擎、反作弊、代理工具与用户白名单永不触碰；
 //! - **可逆优先**：默认动作 `Hide`（`SW_HIDE`），保留最近 100 条命中记录，支持一键「还原窗口并加白名单」；
 //! - **现成规则导入 + 3 秒指针抓窗**：支持导入 MemTide JSON / 火绒导出 JSON / `exe|class|title` 文本，以及指针抓窗自动生成规则。
 
@@ -14,9 +14,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
+#[cfg(not(test))]
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(not(test))]
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -24,14 +29,15 @@ use windows_sys::Win32::Graphics::Gdi::{
 #[cfg(not(test))]
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 #[cfg(not(test))]
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, PostMessageW, WM_CLOSE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetMessageW, KillTimer, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SW_HIDE, SetTimer,
+    WM_APP, WM_CLOSE, WM_TIMER, WM_USER,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostThreadMessageW, SW_SHOW,
     ShowWindowAsync, WM_QUIT, WindowFromPoint,
 };
-#[cfg(not(test))]
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use crate::config;
 use crate::proc_util::{
@@ -98,6 +104,10 @@ const POPUP_HARD_PROTECTED_EXES: &[&str] = &[
     "tabtip.exe",
     "applicationframehost.exe",
     "systemsettings.exe",
+    "node.exe",
+    "dsh-*.exe",
+    "agy.exe",
+    "agy-*.exe",
     "verge-mihomo.exe",
     "mihomo*.exe",
     "clash*.exe",
@@ -612,17 +622,150 @@ pub fn popup_config_path() -> Option<PathBuf> {
 }
 
 static POPUP_CFG: OnceLock<Mutex<PopupGuardConfig>> = OnceLock::new();
+static PERSIST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static POPUP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static RECENT_HITS: OnceLock<Mutex<VecDeque<PopupHitEvent>>> = OnceLock::new();
 #[cfg(not(test))]
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 static TOTAL_HITS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_BLOCKED: AtomicU64 = AtomicU64::new(0);
+static STATS_DIRTY: AtomicBool = AtomicBool::new(false);
+static STATS_NOTIFY_PENDING: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static FLUSH_FAIL_STREAK: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(test))]
+static LAST_FLUSH_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(not(test))]
+static LAST_HOOK_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+#[cfg(not(test))]
 static WORKER_STARTED: OnceLock<()> = OnceLock::new();
-static WORKER_GATE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+static WORKER_GATE: OnceLock<(Mutex<WorkerSignal>, Condvar)> = OnceLock::new();
+
+/// `SetWinEventHook` 失败后重试前的退避时长（避免无退避 100% CPU 自旋）。
+const HOOK_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+/// 命中弹窗事件后的统计异步落盘合并窗口（毫秒）。
+const STATS_FLUSH_INTERVAL_MS: u32 = 2_000;
+/// 统计异步落盘连续失败时的基础/最大退避时长（毫秒）。
+const STATS_FLUSH_FAIL_BASE_MS: u32 = 5_000;
+const STATS_FLUSH_FAIL_MAX_MS: u32 = 30_000;
+/// 通知 `popup-guard` 消息循环安排统计异步落盘的私有线程消息。
+#[cfg(not(test))]
+const WM_APP_FLUSH_STATS: u32 = WM_APP + 1;
+
+/// 统计异步落盘的重试延迟：正常 2s 合并；连续失败后指数退避 5s → 10s → 20s → 30s（封顶）。
+fn stats_flush_delay_ms(fail_streak: u32) -> u32 {
+    if fail_streak == 0 {
+        STATS_FLUSH_INTERVAL_MS
+    } else {
+        let shift = (fail_streak - 1).min(4);
+        STATS_FLUSH_FAIL_BASE_MS
+            .saturating_mul(1u32 << shift)
+            .min(STATS_FLUSH_FAIL_MAX_MS)
+    }
+}
+
+/// 连续写盘失败时仅在错误文本变化或固定节点记录 ERROR 日志，避免刷屏。
+fn should_log_flush_error(prev_err: Option<&str>, new_err: &str, fail_streak: u32) -> bool {
+    if prev_err != Some(new_err) {
+        return true;
+    }
+    matches!(fail_streak, 1 | 6 | 12) || (fail_streak > 12 && fail_streak.is_multiple_of(12))
+}
+
+/// 标记统计 dirty 并仅在投递成功时保持 `notify_pending`；失败或 `tid == 0` 立即复位以便重试。
+fn request_stats_flush(
+    dirty: &AtomicBool,
+    notify_pending: &AtomicBool,
+    hook_tid: &AtomicU32,
+    post_msg: impl FnOnce(u32) -> bool,
+    wake_idle: impl FnOnce(),
+) -> bool {
+    dirty.store(true, Ordering::SeqCst);
+    if notify_pending.swap(true, Ordering::SeqCst) {
+        return true;
+    }
+    let tid = hook_tid.load(Ordering::SeqCst);
+    if tid != 0 {
+        if post_msg(tid) {
+            true
+        } else {
+            notify_pending.store(false, Ordering::SeqCst);
+            false
+        }
+    } else {
+        notify_pending.store(false, Ordering::SeqCst);
+        wake_idle();
+        false
+    }
+}
+
+#[derive(Default)]
+struct WorkerSignal {
+    stop: bool,
+    config_gen: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookRetryDecision {
+    Stop,
+    GoIdle,
+    RetryNow,
+    RetryAfter(Duration),
+}
+
+fn decide_after_hook_failure(stop: bool, enabled: bool, config_changed: bool) -> HookRetryDecision {
+    if stop {
+        HookRetryDecision::Stop
+    } else if !enabled {
+        HookRetryDecision::GoIdle
+    } else if config_changed {
+        HookRetryDecision::RetryNow
+    } else {
+        HookRetryDecision::RetryAfter(HOOK_RETRY_BACKOFF)
+    }
+}
+
+fn persist_lock() -> &'static Mutex<()> {
+    PERSIST_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn merge_newer_stats(target: &mut PopupStats, latest: &PopupStats) {
+    if latest.lifetime_hits > target.lifetime_hits
+        || latest.lifetime_blocked > target.lifetime_blocked
+    {
+        *target = latest.clone();
+    }
+}
+
+fn next_popup_tmp_path(path: &Path) -> PathBuf {
+    let seq = POPUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(
+        "popup_guard.{}.{}.{}.tmp",
+        std::process::id(),
+        unix_ms(),
+        seq
+    ))
+}
+
+#[cfg(not(test))]
+fn record_hook_error(msg: &str) {
+    let cell = LAST_HOOK_ERROR.get_or_init(|| Mutex::new(None));
+    let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_deref() != Some(msg) {
+        crate::log::error(msg);
+        *g = Some(msg.to_string());
+    }
+}
+
+#[cfg(not(test))]
+fn clear_last_hook_error() {
+    if let Some(cell) = LAST_HOOK_ERROR.get() {
+        *cell.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
 
 fn cfg_cell() -> &'static Mutex<PopupGuardConfig> {
     POPUP_CFG.get_or_init(|| {
@@ -639,8 +782,8 @@ fn hits_cell() -> &'static Mutex<VecDeque<PopupHitEvent>> {
     RECENT_HITS.get_or_init(|| Mutex::new(VecDeque::with_capacity(100)))
 }
 
-fn gate_pair() -> &'static (Mutex<bool>, Condvar) {
-    WORKER_GATE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+fn gate_pair() -> &'static (Mutex<WorkerSignal>, Condvar) {
+    WORKER_GATE.get_or_init(|| (Mutex::new(WorkerSignal::default()), Condvar::new()))
 }
 
 pub fn load_config() -> PopupGuardConfig {
@@ -653,28 +796,33 @@ fn current_day_key() -> i64 {
 }
 
 pub fn save_config(cfg: &PopupGuardConfig) -> Result<(), String> {
+    let _persist = persist_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut clean = cfg.clone();
     clean.ensure_builtin_rules();
     // 保留后台运行期间已经增长的最新统计计数，避免保存表单把刚记录的拦截数覆盖回旧值
     {
         let existing = cfg_cell().lock().unwrap_or_else(|e| e.into_inner());
-        if existing.stats.lifetime_hits > clean.stats.lifetime_hits
-            || existing.stats.lifetime_blocked > clean.stats.lifetime_blocked
-        {
-            clean.stats = existing.stats.clone();
-        }
+        merge_newer_stats(&mut clean.stats, &existing.stats);
     }
     let Some(path) = popup_config_path() else {
         return Err("无法解析配置目录".to_string());
     };
     save_config_to_path(&path, &clean)?;
-    *cfg_cell().lock().unwrap_or_else(|e| e.into_inner()) = clean;
+    {
+        // 写盘期间回调线程可能仍在内存里推进 stats，提交前再次合并防回退；
+        // STATS_DIRTY 会保持为 true，由后台线程随后把合并后的新配置+统计落盘。
+        let mut existing = cfg_cell().lock().unwrap_or_else(|e| e.into_inner());
+        merge_newer_stats(&mut clean.stats, &existing.stats);
+        *existing = clean;
+    }
+    drop(_persist);
     notify_worker_config_changed();
     Ok(())
 }
 
 /// 一键清零本次、今日与累计拦截统计并持久化。
 pub fn reset_stats() -> Result<(), String> {
+    let _persist = persist_lock().lock().unwrap_or_else(|e| e.into_inner());
     TOTAL_HITS.store(0, Ordering::Relaxed);
     TOTAL_BLOCKED.store(0, Ordering::Relaxed);
     let updated = {
@@ -683,6 +831,7 @@ pub fn reset_stats() -> Result<(), String> {
             day_key: current_day_key(),
             ..PopupStats::default()
         };
+        STATS_DIRTY.store(false, Ordering::SeqCst);
         g.clone()
     };
     if let Some(path) = popup_config_path() {
@@ -699,9 +848,14 @@ pub fn save_config_to_path(path: &Path, cfg: &PopupGuardConfig) -> Result<(), St
     }
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("序列化弹窗守护配置失败：{e}"))?;
-    let tmp = path.with_file_name(format!("popup_guard.{}.{}.tmp", std::process::id(), unix_ms()));
+    let tmp = next_popup_tmp_path(path);
     {
-        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("写入临时配置失败：{e}"))?;
+        // 仅清理本次 create_new 独占创建的临时文件，杜绝同名撞车或误删既有文件
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("写入临时配置失败：{e}"))?;
         if let Err(e) = f.write_all(json.as_bytes()).and_then(|()| f.sync_all()) {
             drop(f);
             let _ = std::fs::remove_file(&tmp);
@@ -713,6 +867,43 @@ pub fn save_config_to_path(path: &Path, cfg: &PopupGuardConfig) -> Result<(), St
         return Err(format!("原子保存弹窗守护配置失败：{e}"));
     }
     Ok(())
+}
+
+#[cfg(not(test))]
+fn flush_dirty_stats() {
+    if !STATS_DIRTY.load(Ordering::Acquire) {
+        return;
+    }
+    let _persist = persist_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if !STATS_DIRTY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let snapshot = cfg_cell().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(path) = popup_config_path() {
+        match save_config_to_path(&path, &snapshot) {
+            Ok(()) => {
+                FLUSH_FAIL_STREAK.store(0, Ordering::Release);
+                if let Some(cell) = LAST_FLUSH_ERROR.get() {
+                    *cell.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+            }
+            Err(e) => {
+                STATS_DIRTY.store(true, Ordering::Release);
+                let streak = FLUSH_FAIL_STREAK
+                    .fetch_add(1, Ordering::AcqRel)
+                    .saturating_add(1);
+                let cell = LAST_FLUSH_ERROR.get_or_init(|| Mutex::new(None));
+                let mut prev = cell.lock().unwrap_or_else(|e| e.into_inner());
+                if should_log_flush_error(prev.as_deref(), &e, streak) {
+                    let delay_s = stats_flush_delay_ms(streak) / 1000;
+                    crate::log::error(&format!(
+                        "弹窗守护异步保存统计失败（连续第 {streak} 次，将在 {delay_s}s 后重试）：{e}"
+                    ));
+                    *prev = Some(e);
+                }
+            }
+        }
+    }
 }
 
 pub fn recent_hits() -> Vec<PopupHitEvent> {
@@ -746,19 +937,32 @@ fn push_hit_event(ev: PopupHitEvent) {
     if is_blocked {
         TOTAL_BLOCKED.fetch_add(1, Ordering::Relaxed);
     }
-    let snapshot_to_save = {
+    {
         let mut g = cfg_cell().lock().unwrap_or_else(|e| e.into_inner());
         g.stats.record_at(current_day_key(), is_blocked);
-        g.clone()
-    };
-    if let Some(path) = popup_config_path() {
-        let _ = save_config_to_path(&path, &snapshot_to_save);
     }
-    let mut q = hits_cell().lock().unwrap_or_else(|e| e.into_inner());
-    if q.len() >= 100 {
-        q.pop_back();
+    {
+        let mut q = hits_cell().lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= 100 {
+            q.pop_back();
+        }
+        q.push_front(ev);
     }
-    q.push_front(ev);
+    // 回调线程只置 dirty 并投递线程消息，绝不同步 sync_all() 阻塞系统钩子；
+    // PostThreadMessageW 返回 0 或 tid==0 时清回待通知标记以便后续重试，杜绝永久失活。
+    let _ = request_stats_flush(
+        &STATS_DIRTY,
+        &STATS_NOTIFY_PENDING,
+        &HOOK_THREAD_ID,
+        |tid| {
+            // SAFETY: 通知 popup-guard 消息循环启动合并定时器异步落盘。
+            unsafe { PostThreadMessageW(tid, WM_APP_FLUSH_STATS, 0, 0) != 0 }
+        },
+        || {
+            let (_, cv) = gate_pair();
+            cv.notify_all();
+        },
+    );
 }
 
 // ── Win32 窗口探针、事件钩子与误杀还原 ────────────────────────────────────
@@ -859,11 +1063,10 @@ pub fn capture_window_under_cursor() -> Result<WindowSnapshot, String> {
 /// 一键还原被隐藏的窗口并将其进程加入白名单（验证 PID + creation_time 防复用误操作）。
 pub fn restore_and_whitelist_event(event_id: u64) -> Result<String, String> {
     let ev = {
-        let mut q = hits_cell().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(slot) = q.iter_mut().find(|e| e.id == event_id) else {
+        let q = hits_cell().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = q.iter().find(|e| e.id == event_id) else {
             return Err("未找到对应的拦截记录".to_string());
         };
-        slot.restored = true;
         slot.clone()
     };
 
@@ -902,11 +1105,26 @@ pub fn restore_and_whitelist_event(event_id: u64) -> Result<String, String> {
         save_config(&cfg)?;
     }
 
+    // 仅在白名单持久化成功后才将内存记录标记为已还原，保存失败时允许用户重试
+    {
+        let mut q = hits_cell().lock().unwrap_or_else(|e| e.into_inner());
+        mark_event_restored(&mut q, event_id);
+    }
+
     Ok(if restored_window {
         format!("已还原 {} 窗口并加入白名单", ev.exe_name)
     } else {
         format!("已将 {} 加入白名单（原窗口已关闭或退出）", ev.exe_name)
     })
+}
+
+fn mark_event_restored(q: &mut VecDeque<PopupHitEvent>, event_id: u64) -> bool {
+    if let Some(slot) = q.iter_mut().find(|e| e.id == event_id) {
+        slot.restored = true;
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(not(test))]
@@ -991,13 +1209,17 @@ pub fn notify_worker_config_changed() {
             let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
         }
     }
-    let (_, cv) = gate_pair();
+    let (lock, cv) = gate_pair();
+    {
+        let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
+        sig.config_gen = sig.config_gen.wrapping_add(1);
+    }
     cv.notify_all();
 }
 
 pub fn shutdown() {
     let (lock, cv) = gate_pair();
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    lock.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
     let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
     if tid != 0 {
         // SAFETY: 通知 popup-guard 线程退出消息循环。
@@ -1009,22 +1231,60 @@ pub fn shutdown() {
 }
 
 #[cfg(not(test))]
+fn wait_after_hook_failure() {
+    let (lock, cv) = gate_pair();
+    let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let observed_gen = sig.config_gen;
+    let deadline = Instant::now() + HOOK_RETRY_BACKOFF;
+    loop {
+        match decide_after_hook_failure(
+            sig.stop,
+            load_config().enabled,
+            sig.config_gen != observed_gen,
+        ) {
+            HookRetryDecision::Stop | HookRetryDecision::GoIdle | HookRetryDecision::RetryNow => {
+                break;
+            }
+            HookRetryDecision::RetryAfter(_) => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, _) = cv.wait_timeout(sig, rem).unwrap_or_else(|e| e.into_inner());
+                sig = next;
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
 fn worker_loop() {
     let (lock, cv) = gate_pair();
     loop {
+        if STATS_DIRTY.load(Ordering::Acquire) {
+            flush_dirty_stats();
+        }
         {
-            let mut stop = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !*stop && !load_config().enabled {
-                stop = cv.wait(stop).unwrap_or_else(|e| e.into_inner());
+            let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !sig.stop && !load_config().enabled {
+                sig = cv.wait(sig).unwrap_or_else(|e| e.into_inner());
             }
-            if *stop {
+            if sig.stop {
+                drop(sig);
+                flush_dirty_stats();
                 break;
             }
         }
 
+        let hook_failed;
         // SAFETY: 当前线程专属 WinEventHook 与 GetMessageW 消息循环。
         unsafe {
             let tid = GetCurrentThreadId();
+            // 先强制建立本线程 Win32 消息队列再公开 HOOK_THREAD_ID，避免早期 PostThreadMessageW 丢消息
+            let mut init_msg: MSG = std::mem::zeroed();
+            let _ = PeekMessageW(&mut init_msg, std::ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
             HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
             let hook = SetWinEventHook(
                 EVENT_OBJECT_SHOW,
@@ -1036,21 +1296,76 @@ fn worker_loop() {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             );
             if !hook.is_null() {
+                hook_failed = false;
+                clear_last_hook_error();
                 HOOK_ACTIVE.store(true, Ordering::SeqCst);
                 let mut msg: MSG = std::mem::zeroed();
+                let mut flush_timer: usize = 0;
+                // 若在 HOOK_THREAD_ID 发布前（tid == 0）已有待落盘统计，进入消息循环前先补挂定时器
+                if STATS_DIRTY.load(Ordering::SeqCst) {
+                    let delay_ms = stats_flush_delay_ms(FLUSH_FAIL_STREAK.load(Ordering::Acquire));
+                    flush_timer = SetTimer(std::ptr::null_mut(), 0, delay_ms, None);
+                    if flush_timer == 0 {
+                        flush_dirty_stats();
+                    }
+                }
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    if msg.message == WM_APP_FLUSH_STATS {
+                        STATS_NOTIFY_PENDING.store(false, Ordering::SeqCst);
+                        if flush_timer == 0 && STATS_DIRTY.load(Ordering::Acquire) {
+                            let delay_ms =
+                                stats_flush_delay_ms(FLUSH_FAIL_STREAK.load(Ordering::Acquire));
+                            flush_timer = SetTimer(std::ptr::null_mut(), 0, delay_ms, None);
+                            if flush_timer == 0 {
+                                flush_dirty_stats();
+                            }
+                        }
+                    } else if msg.message == WM_TIMER
+                        && flush_timer != 0
+                        && msg.wParam == flush_timer
+                    {
+                        let _ = KillTimer(std::ptr::null_mut(), flush_timer);
+                        flush_timer = 0;
+                        STATS_NOTIFY_PENDING.store(false, Ordering::SeqCst);
+                        flush_dirty_stats();
+                        if STATS_DIRTY.load(Ordering::Acquire) {
+                            let delay_ms =
+                                stats_flush_delay_ms(FLUSH_FAIL_STREAK.load(Ordering::Acquire));
+                            flush_timer = SetTimer(std::ptr::null_mut(), 0, delay_ms, None);
+                        }
+                    }
                     if !load_config().enabled {
                         break;
                     }
                 }
+                if flush_timer != 0 {
+                    let _ = KillTimer(std::ptr::null_mut(), flush_timer);
+                }
                 let _ = UnhookWinEvent(hook);
                 HOOK_ACTIVE.store(false, Ordering::SeqCst);
+                HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+                STATS_NOTIFY_PENDING.store(false, Ordering::SeqCst);
+                flush_dirty_stats();
+            } else {
+                hook_failed = true;
+                let last_error = GetLastError();
+                HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+                STATS_NOTIFY_PENDING.store(false, Ordering::SeqCst);
+                let msg = format!(
+                    "SetWinEventHook 挂载失败 (返回 NULL, last_error={last_error})，将在 {}s 后重试",
+                    HOOK_RETRY_BACKOFF.as_secs()
+                );
+                record_hook_error(&msg);
             }
-            HOOK_THREAD_ID.store(0, Ordering::SeqCst);
         }
 
-        if *lock.lock().unwrap_or_else(|e| e.into_inner()) {
+        if lock.lock().unwrap_or_else(|e| e.into_inner()).stop {
+            flush_dirty_stats();
             break;
+        }
+        if hook_failed {
+            flush_dirty_stats();
+            wait_after_hook_failure();
         }
     }
 }
@@ -1090,7 +1405,7 @@ mod tests {
         cfg.whitelist_exes.push("wpsnotify.exe".into());
         assert!(match_popup_rule(&wps_pop, &cfg, 1000).is_none());
 
-        // 4) 即使恶意自定义规则试图拦截 explorer.exe / llama-server.exe / ollama.exe 也必须被硬保护阻断
+        // 4) 即使恶意自定义规则试图拦截 explorer.exe / radiance.exe / node.exe 也必须被硬保护阻断
         cfg.rules.push(PopupRule {
             id: "bad_rule".into(),
             name: "too broad".into(),
@@ -1103,8 +1418,8 @@ mod tests {
             action: PopupAction::Close,
         });
         assert!(match_popup_rule(&sample_win("explorer.exe", "CabinetWClass", "桌面", 300, 200), &cfg, 1000).is_none());
-        assert!(match_popup_rule(&sample_win("llama-server.exe", "Win", "AI", 300, 200), &cfg, 1000).is_none());
-        assert!(match_popup_rule(&sample_win("ollama.exe", "Win", "LLM", 300, 200), &cfg, 1000).is_none());
+        assert!(match_popup_rule(&sample_win("radiance.exe", "Win", "AI", 300, 200), &cfg, 1000).is_none());
+        assert!(match_popup_rule(&sample_win("node.exe", "Win", "DSH", 300, 200), &cfg, 1000).is_none());
         assert!(match_popup_rule(&sample_win("verge-mihomo.exe", "Win", "Proxy", 300, 200), &cfg, 1000).is_none());
         // 自身 PID 也绝不命中
         let mut own = sample_win("random.exe", "Win", "Ad", 300, 200);
@@ -1156,5 +1471,166 @@ mod tests {
         assert_eq!(st.today_blocked, 1);
         assert_eq!(st.lifetime_hits, 3);
         assert_eq!(st.lifetime_blocked, 2);
+    }
+
+    #[test]
+    fn hook_failure_backoff_decision_matrix() {
+        assert_eq!(
+            decide_after_hook_failure(true, true, false),
+            HookRetryDecision::Stop
+        );
+        assert_eq!(
+            decide_after_hook_failure(false, false, false),
+            HookRetryDecision::GoIdle
+        );
+        assert_eq!(
+            decide_after_hook_failure(false, true, true),
+            HookRetryDecision::RetryNow
+        );
+        assert_eq!(
+            decide_after_hook_failure(false, true, false),
+            HookRetryDecision::RetryAfter(HOOK_RETRY_BACKOFF)
+        );
+    }
+
+    #[test]
+    fn save_config_tmp_paths_are_unique_and_merge_newer_stats_preserves_counts() {
+        let dir = std::env::temp_dir().join(format!(
+            "memtide_popup_test_{}_{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let path = dir.join("popup_guard.json");
+        let t1 = next_popup_tmp_path(&path);
+        let t2 = next_popup_tmp_path(&path);
+        assert_ne!(t1, t2, "连续生成的临时文件名必须唯一");
+
+        let mut cfg = PopupGuardConfig::default();
+        cfg.whitelist_exes.push("demo.exe".into());
+        save_config_to_path(&path, &cfg).expect("atomic save ok");
+        let saved: PopupGuardConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.whitelist_exes, vec!["demo.exe"]);
+
+        let mut stale = PopupStats {
+            day_key: 100,
+            today_hits: 2,
+            today_blocked: 1,
+            lifetime_hits: 10,
+            lifetime_blocked: 4,
+        };
+        let newer = PopupStats {
+            day_key: 100,
+            today_hits: 3,
+            today_blocked: 2,
+            lifetime_hits: 11,
+            lifetime_blocked: 5,
+        };
+        merge_newer_stats(&mut stale, &newer);
+        assert_eq!(stale, newer);
+
+        let mut q = VecDeque::new();
+        q.push_front(PopupHitEvent {
+            id: 7,
+            time_unix: 1,
+            hwnd_raw: 0,
+            pid: 123,
+            creation_time: 0,
+            exe_name: "demo.exe".into(),
+            class_name: "C".into(),
+            title: "T".into(),
+            rule_name: "R".into(),
+            action_taken: PopupAction::Hide,
+            restored: false,
+        });
+        assert!(!mark_event_restored(&mut q, 999));
+        assert!(!q[0].restored);
+        assert!(mark_event_restored(&mut q, 7));
+        assert!(q[0].restored);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_flush_notify_retries_after_post_failure_and_backs_off_errors() {
+        let dirty = AtomicBool::new(false);
+        let pending = AtomicBool::new(false);
+        let tid = AtomicU32::new(0);
+        let mut woke_idle = 0usize;
+        let mut post_calls = 0usize;
+
+        // 1) tid == 0：保留 dirty，清回 pending 并唤醒 idle 线程
+        assert!(!request_stats_flush(
+            &dirty,
+            &pending,
+            &tid,
+            |_| {
+                post_calls += 1;
+                true
+            },
+            || woke_idle += 1,
+        ));
+        assert!(dirty.load(Ordering::SeqCst));
+        assert!(!pending.load(Ordering::SeqCst));
+        assert_eq!(post_calls, 0);
+        assert_eq!(woke_idle, 1);
+
+        // 2) tid != 0 但 PostThreadMessageW 返回失败：清回 pending，下一次必须允许重试
+        tid.store(4242, Ordering::SeqCst);
+        assert!(!request_stats_flush(
+            &dirty,
+            &pending,
+            &tid,
+            |t| {
+                assert_eq!(t, 4242);
+                post_calls += 1;
+                false
+            },
+            || woke_idle += 1,
+        ));
+        assert!(dirty.load(Ordering::SeqCst));
+        assert!(!pending.load(Ordering::SeqCst));
+        assert_eq!(post_calls, 1);
+
+        // 3) 重试投递成功：pending 置 true，期间重入不再重复发消息
+        assert!(request_stats_flush(
+            &dirty,
+            &pending,
+            &tid,
+            |_| {
+                post_calls += 1;
+                true
+            },
+            || woke_idle += 1,
+        ));
+        assert!(pending.load(Ordering::SeqCst));
+        assert_eq!(post_calls, 2);
+        assert!(request_stats_flush(
+            &dirty,
+            &pending,
+            &tid,
+            |_| {
+                post_calls += 1;
+                true
+            },
+            || woke_idle += 1,
+        ));
+        assert_eq!(post_calls, 2, "已挂起通知期间不应重复投递消息");
+
+        // 4) 失败退避与日志限频
+        assert_eq!(stats_flush_delay_ms(0), 2_000);
+        assert_eq!(stats_flush_delay_ms(1), 5_000);
+        assert_eq!(stats_flush_delay_ms(2), 10_000);
+        assert_eq!(stats_flush_delay_ms(3), 20_000);
+        assert_eq!(stats_flush_delay_ms(4), 30_000);
+        assert_eq!(stats_flush_delay_ms(10), 30_000);
+
+        assert!(should_log_flush_error(None, "disk full", 1));
+        assert!(!should_log_flush_error(Some("disk full"), "disk full", 2));
+        assert!(!should_log_flush_error(Some("disk full"), "disk full", 5));
+        assert!(should_log_flush_error(Some("disk full"), "disk full", 6));
+        assert!(should_log_flush_error(Some("disk full"), "disk full", 12));
+        assert!(should_log_flush_error(Some("disk full"), "disk full", 24));
+        assert!(should_log_flush_error(Some("disk full"), "access denied", 3));
     }
 }

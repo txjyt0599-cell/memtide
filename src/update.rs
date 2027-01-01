@@ -45,6 +45,7 @@ pub const AUTO_CHECK_INTERVAL_SECS: i64 = 24 * 3600;
 const MAX_UPDATE_RESPONSE_BYTES: usize = 512 * 1024;
 const MIN_BINARY_BYTES: u64 = 512 * 1024;
 const MAX_BINARY_BYTES: u64 = 32 * 1024 * 1024;
+const DOWNLOAD_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 const GITHUB_API_HEADERS: &str =
     "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
 
@@ -1431,12 +1432,35 @@ fn winhttp_get_text(
     })
 }
 
+fn check_download_deadline(
+    deadline: std::time::Instant,
+    now: std::time::Instant,
+) -> Result<(), String> {
+    if now >= deadline {
+        return Err("下载新版主程序超过 120 秒总时长上限，已中止。".to_string());
+    }
+    Ok(())
+}
+
+fn verify_downloaded_length(written: u64, total_bytes: Option<u64>) -> Result<(), String> {
+    if let Some(expected) = total_bytes
+        && expected > 0
+        && written != expected
+    {
+        return Err(format!(
+            "下载文件长度不完整（预期 {expected} 字节，实际 {written} 字节），已中止替换。"
+        ));
+    }
+    Ok(())
+}
+
 /// 流式下载可执行文件到 `dest_path`，同步计算 SHA-256 并上报字节进度。
 fn winhttp_download_binary_with_sha256(
     url: &str,
     dest_path: &Path,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<(u64, [u8; 2], String), String> {
+    let deadline = std::time::Instant::now() + DOWNLOAD_TOTAL_BUDGET;
     let (_session, _conn, req, status_code) = open_winhttp_request(url, None, true, 30_000)?;
     if status_code != 200 {
         return Err(format!("下载新版主程序失败（HTTP {status_code}）"));
@@ -1478,6 +1502,7 @@ fn winhttp_download_binary_with_sha256(
     on_progress(0, total_bytes);
 
     loop {
+        check_download_deadline(deadline, std::time::Instant::now())?;
         let mut avail: u32 = 0;
         // SAFETY: req 句柄有效。
         if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
@@ -1500,6 +1525,7 @@ fn winhttp_download_binary_with_sha256(
         if ok == 0 {
             return Err("读取新版程序下载数据失败".to_string());
         }
+        check_download_deadline(deadline, std::time::Instant::now())?;
         if read_n == 0 {
             break;
         }
@@ -1527,6 +1553,9 @@ fn winhttp_download_binary_with_sha256(
             on_progress(written, total_bytes);
         }
     }
+
+    // 在刷盘与 SHA-256 校验之前显式核对 Content-Length，给出更精准的截断/长度异常报错
+    verify_downloaded_length(written, total_bytes)?;
 
     file.sync_all()
         .map_err(|e| format!("刷写更新临时文件失败：{e}"))?;
@@ -1940,6 +1969,80 @@ e04cbc8876410652c012334b0e36ef3625ecc5419367c21be543f1abb2f06f13  MemTide-window
         .expect_err("non-PE must fail MZ check");
         assert!(err_mz.contains("MZ"), "err={err_mz}");
         assert_eq!(std::fs::read(&target_exe).unwrap(), valid_pe);
+
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_deadline_and_content_length_checks_reject_truncation_and_timeout() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        assert!(check_download_deadline(now + Duration::from_secs(1), now).is_ok());
+        assert!(check_download_deadline(now, now).is_err());
+
+        assert!(verify_downloaded_length(4096, Some(4096)).is_ok());
+        assert!(verify_downloaded_length(2048, None).is_ok());
+        assert!(verify_downloaded_length(2048, Some(0)).is_ok());
+        let len_err = verify_downloaded_length(2048, Some(4096)).unwrap_err();
+        assert!(len_err.contains("4096") && len_err.contains("2048"), "err={len_err}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf);
+                let mut partial = vec![0x90u8; 2048];
+                partial[0] = b'M';
+                partial[1] = b'Z';
+                let head = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(&partial);
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "memtide_dl_trunc_test_{}_{}",
+            std::process::id(),
+            crate::proc_util::unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_exe = dir.join("memtide.exe");
+        std::fs::write(&target_exe, b"MZ_OLD").unwrap();
+        let info = ReleaseInfo {
+            tag_name: "v0.9.9".into(),
+            version: "0.9.9".into(),
+            title: "MemTide v0.9.9".into(),
+            html_url: "https://github.com/txjyt0599-cell/memtide/releases/tag/v0.9.9".into(),
+            published_date: "2026-12-31".into(),
+            summary: String::new(),
+            exe_asset_name: Some("memtide.exe".into()),
+            exe_download_url: Some(format!("http://127.0.0.1:{port}/dl/trunc")),
+            exe_sha256: Some("0".repeat(64)),
+            sha256sums_url: None,
+            zip_download_url: None,
+            via_redirect_fallback: true,
+        };
+        let err = download_and_apply_update_to_path(
+            &info,
+            &format!("http://127.0.0.1:{port}/dl/trunc"),
+            &target_exe,
+            1024,
+            false,
+            &mut |_| {},
+        )
+        .expect_err("truncated response must fail before sha256 check");
+        assert!(
+            err.contains("长度不完整") || err.contains("中断") || err.contains("失败"),
+            "unexpected err={err}"
+        );
+        assert!(!err.contains("SHA-256"), "should fail before sha256: {err}");
+        assert!(!dir.join("memtide.exe.update.new").exists());
+        assert_eq!(std::fs::read(&target_exe).unwrap(), b"MZ_OLD");
 
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);

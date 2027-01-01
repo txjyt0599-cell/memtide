@@ -22,25 +22,77 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::proc_util::{
-    OwnedHandle, open_process, query_image_name, query_memory_counters, query_process_times,
+    OwnedHandle, file_name_of, format_bytes, last_win32_error, open_process, query_image_name_ex,
+    query_memory_counters_ex, query_process_times_ex, session_id_for_pid,
 };
+
+/// Win32 ERROR_ACCESS_DENIED / ERROR_INVALID_PARAMETER（OpenProcess 对不存在的 PID 返回后者）。
+pub const WIN32_ACCESS_DENIED: u32 = 5;
+pub const WIN32_INVALID_PARAMETER: u32 = 87;
+
+/// 单进程修剪三分类（与 policy 的 trims_ok / trims_skipped / trims_failed 一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrimOutcome {
+    Success,
+    Skipped,
+    Failed,
+}
+
+impl Default for TrimOutcome {
+    fn default() -> Self {
+        // 保守缺省：未判定一律按失败计，绝不被当成成功
+        TrimOutcome::Failed
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct TrimResult {
     pub pid: u32,
     pub name: String,
     pub ok: bool,
-    pub ws_before: u64,
-    pub ws_after: u64,
-    pub shared_before: u64,
-    pub private_before: u64,
-    pub private_commit_before: u64,
-    pub private_commit_after: u64,
-    pub page_faults_before: u32,
-    pub page_faults_after: u32,
-    /// "shared_dominant" | "full" | "skipped_private" | "skipped_private_cap" | "skipped_small" | "denied"
+    /// 三分类唯一判定：success / skipped / failed（ok 仅为 outcome==Success 的便捷镜像）。
+    pub outcome: TrimOutcome,
+    /// 结束阶段："validate" | "open" | "identity" | "query" | "gate" | "trim" | "sample_after" | "done"
+    pub stage: &'static str,
+    /// 未测/不可得一律 None（JSON 为 null），绝不当 0 冒充已知。
+    pub ws_before: Option<u64>,
+    pub ws_after: Option<u64>,
+    pub shared_before: Option<u64>,
+    pub private_before: Option<u64>,
+    pub private_commit_before: Option<u64>,
+    pub private_commit_after: Option<u64>,
+    pub page_faults_before: Option<u32>,
+    pub page_faults_after: Option<u32>,
+    /// "shared_dominant" | "full" | "skipped_private" | "skipped_private_cap" | "skipped_small" | "denied" | "skipped_exited" | "skipped_identity_changed"
     pub mode: String,
     pub error: Option<String>,
+    /// 真实失败/已确认退出对应的 Win32 码（成功为 Some(0)）；策略跳过无码为 None。
+    pub win32_code: Option<u32>,
+    /// OpenProcess 两次尝试各自的实际 GetLastError（按尝试顺序），失败时保留各次错误。
+    pub open_errors: Vec<u32>,
+    /// 进程会话 ID（查询失败为 None → 展示为“未知”）。
+    pub session_id: Option<u32>,
+    /// 成功返回后再次采样失败时的 Win32 码（此时 ws_after 为 None，不虚报回收量）。
+    pub sample_after_error: Option<u32>,
+    /// 已脱敏单行中文诊断：名称+PID、会话、结果/原因、失败阶段、可得 Win32 码、工作集前→后。
+    pub detail: String,
+}
+
+impl TrimResult {
+    /// 真实权限拒绝（仅此类进入自动清理的有限退避）：打开句柄两次尝试均为 ERROR_ACCESS_DENIED，
+    /// 或 EmptyWorkingSet 返回 ERROR_ACCESS_DENIED。策略跳过/已退出/身份变化/查询失败都不算。
+    pub fn is_permission_denied(&self) -> bool {
+        self.outcome == TrimOutcome::Failed
+            && match self.stage {
+                "open" => {
+                    !self.open_errors.is_empty()
+                        && self.open_errors.iter().all(|&c| c == WIN32_ACCESS_DENIED)
+                }
+                "trim" => self.win32_code == Some(WIN32_ACCESS_DENIED),
+                _ => false,
+            }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -96,106 +148,420 @@ pub fn shared_gate_allows(
 // 单进程工作集修剪
 // ---------------------------------------------------------------------------
 
-fn open_trim_handle(pid: u32) -> Result<OwnedHandle, u32> {
-    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA;
-    if let Some(h) = open_process(pid, access) {
-        return Ok(h);
+/// 脱敏展示名：只取文件名部分，剔除控制/方向覆盖字符，折叠空白，限长 48 字符。
+fn sanitize_display_name(raw: &str) -> String {
+    let base = file_name_of(raw.trim());
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    let mut prev_space = false;
+    for ch in base.chars() {
+        if matches!(ch, '\u{200b}' | '\u{2028}' | '\u{2029}' | '\u{202e}' | '\u{2066}'..='\u{2069}') {
+            continue;
+        }
+        // 控制字符（换行/制表等）折叠为空格，避免单行诊断被注入换行或把词粘连
+        let c = if ch.is_control() || ch.is_whitespace() { ' ' } else { ch };
+        if c == ' ' {
+            if prev_space || out.is_empty() {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if count >= 48 {
+            truncated = true;
+            break;
+        }
+        out.push(c);
+        count += 1;
     }
-    let last_err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
-    let access2 = PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA;
-    if let Some(h) = open_process(pid, access2) {
-        return Ok(h);
+    let trimmed = out.trim_end();
+    if trimmed.is_empty() {
+        "未知名称".to_string()
+    } else if truncated {
+        format!("{trimmed}…")
+    } else {
+        trimmed.to_string()
     }
-    Err(last_err)
+}
+
+fn fmt_ws(v: Option<u64>) -> String {
+    match v {
+        Some(bytes) => format_bytes(bytes),
+        None => "未知".to_string(),
+    }
+}
+
+fn fmt_session(session_id: Option<u32>) -> String {
+    session_id
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "未知".to_string())
+}
+
+fn win32_open_text(errors: &[u32]) -> String {
+    let Some((first, rest)) = errors.split_first() else {
+        return "Win32=—".to_string();
+    };
+    if rest.is_empty() {
+        return format!("Win32={first}");
+    }
+    let retries = rest
+        .iter()
+        .map(|c| format!("Win32={c}"))
+        .collect::<Vec<_>>()
+        .join("，");
+    format!("Win32={first}（重试 {retries}）")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_detail(
+    pid: u32,
+    raw_name: &str,
+    session_id: Option<u32>,
+    verdict: &str,
+    reason: &str,
+    win32_text: &str,
+    ws_before: Option<u64>,
+    ws_after: Option<u64>,
+) -> String {
+    format!(
+        "{} (PID {}) · 会话 {} · {}：{} · {} · 工作集 {}→{}",
+        sanitize_display_name(raw_name),
+        pid,
+        fmt_session(session_id),
+        verdict,
+        reason,
+        win32_text,
+        fmt_ws(ws_before),
+        fmt_ws(ws_after),
+    )
+}
+
+fn win32_text_for(code: u32) -> String {
+    if code == 0 { "Win32=—".to_string() } else { format!("Win32={code}") }
+}
+
+impl TrimResult {
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        mut self,
+        outcome: TrimOutcome,
+        stage: &'static str,
+        mode: &str,
+        verdict: &str,
+        reason: &str,
+        win32_text: &str,
+        error: Option<String>,
+        win32_code: Option<u32>,
+    ) -> TrimResult {
+        self.ok = outcome == TrimOutcome::Success;
+        self.outcome = outcome;
+        self.stage = stage;
+        self.mode = mode.to_string();
+        self.error = error;
+        self.win32_code = win32_code;
+        self.detail = build_detail(
+            self.pid,
+            &self.name,
+            self.session_id,
+            verdict,
+            reason,
+            win32_text,
+            self.ws_before,
+            self.ws_after,
+        );
+        self
+    }
+}
+
+/// 依次以两组权限尝试打开进程；两次都失败时按尝试顺序返回各自的实际 GetLastError。
+fn open_trim_handle(pid: u32) -> Result<OwnedHandle, Vec<u32>> {
+    let mut errors = Vec::with_capacity(2);
+    for access in [
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
+        PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA,
+    ] {
+        if let Some(h) = open_process(pid, access) {
+            return Ok(h);
+        }
+        errors.push(last_win32_error());
+    }
+    Err(errors)
 }
 
 /// 带完整防 TOCTOU 校验与统一闸门的单进程修剪。
+///
+/// 三分类口径（与 policy 统计/诊断/退避唯一对齐）：
+/// - Success：EmptyWorkingSet 返回成功（后采样失败仍是成功，但 ws_after=None、不计回收量、不进回涨观察）；
+/// - Skipped：执行期策略闸门（小工作集/共享占比/私有页上限）或安全跳过（进程已确认退出、身份已变化）；
+/// - Failed：打开句柄失败（非“进程不存在”）、身份不可核实（查询失败/缺少可核对创建时间）、
+///   内存计数查询失败、EmptyWorkingSet 返回失败等真实失败。
 pub fn trim_process_with(req: &TrimRequest) -> TrimResult {
     let mut res = TrimResult { pid: req.pid, ..Default::default() };
+    res.session_id = session_id_for_pid(req.pid);
     if req.pid == 0 || req.pid == 4 {
-        res.mode = "denied".into();
-        res.error = Some("protected_pid".into());
-        return res;
+        res.name = req.expected_name.clone().unwrap_or_default();
+        return res.finish(
+            TrimOutcome::Failed,
+            "validate",
+            "denied",
+            "失败",
+            "受保护的系统 PID，拒绝操作（阶段 validate）",
+            "Win32=—",
+            Some("protected_pid".into()),
+            None,
+        );
     }
     let handle = match open_trim_handle(req.pid) {
         Ok(h) => h,
-        Err(err) => {
-            res.mode = "denied".into();
-            res.error = Some(format!("open_process_failed:{err}"));
-            return res;
+        Err(errors) => {
+            // 展示名：优先计划期名称（此时尚未取得实际映像名）
+            res.name = req.expected_name.clone().unwrap_or_default();
+            let all_gone = !errors.is_empty()
+                && errors.iter().all(|&c| c == WIN32_INVALID_PARAMETER);
+            let primary = errors.first().copied();
+            let code_text = win32_open_text(&errors);
+            let err_codes = errors
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            res.open_errors = errors;
+            if all_gone {
+                // OpenProcess 对不存在的 PID 返回 ERROR_INVALID_PARAMETER：已证实进程不存在（非失败）
+                return res.finish(
+                    TrimOutcome::Skipped,
+                    "open",
+                    "skipped_exited",
+                    "跳过",
+                    "进程已退出（打开句柄返回 ERROR_INVALID_PARAMETER，阶段 open，身份已不存在，未执行）",
+                    &code_text,
+                    Some("process_exited_before_trim".into()),
+                    primary,
+                );
+            }
+            let denied = !res.open_errors.is_empty()
+                && res.open_errors.iter().all(|&c| c == WIN32_ACCESS_DENIED);
+            let reason = if denied {
+                "打开进程句柄被拒绝（ERROR_ACCESS_DENIED，两次权限尝试均失败，阶段 open）"
+            } else {
+                "打开进程句柄失败（两次权限尝试均失败，阶段 open）"
+            };
+            return res.finish(
+                TrimOutcome::Failed,
+                "open",
+                "denied",
+                "失败",
+                reason,
+                &code_text,
+                Some(format!("open_process_failed:{err_codes}")),
+                primary,
+            );
         }
     };
-    res.name = query_image_name(handle.0);
-
-    // PID 复用校验：核对映像名与进程创建时间，防规划到执行之间 PID 被复用
-    if let Some(exp_name) = &req.expected_name
+    // 身份核验：映像名/创建时间任一读不到或缺失都视为身份不可核实 → 绝不执行
+    match query_image_name_ex(handle.0) {
+        Ok(name) => res.name = name,
+        Err(code) => {
+            res.name = req.expected_name.clone().unwrap_or_default();
+            return res.finish(
+                TrimOutcome::Failed,
+                "identity",
+                "denied",
+                "失败",
+                "无法读取进程映像名以核实身份（阶段 identity，未执行）",
+                &win32_text_for(code),
+                Some(format!("query_image_failed:{code}")),
+                (code != 0).then_some(code),
+            );
+        }
+    }
+    if let Some(exp_name) = req.expected_name.as_deref()
         && !exp_name.is_empty()
         && !res.name.eq_ignore_ascii_case(exp_name)
     {
-        res.mode = "denied".into();
-        res.error = Some("pid_name_mismatch".into());
-        return res;
+        return res.finish(
+            TrimOutcome::Skipped,
+            "identity",
+            "skipped_identity_changed",
+            "跳过",
+            "进程身份已变化（映像名与计划不一致，阶段 identity，PID 可能已被复用，未执行）",
+            "Win32=—",
+            Some("pid_name_mismatch".into()),
+            None,
+        );
     }
-    if let Some(exp_ct) = req.expected_creation_time
-        && exp_ct != 0
-    {
-        let actual_ct = query_process_times(handle.0).map_or(0, |t| t.creation_100ns);
-        if actual_ct != exp_ct {
-            res.mode = "denied".into();
-            res.error = Some("pid_creation_time_mismatch".into());
-            return res;
+    let exp_ct = req.expected_creation_time.unwrap_or(0);
+    if exp_ct == 0 {
+        return res.finish(
+            TrimOutcome::Failed,
+            "identity",
+            "denied",
+            "失败",
+            "缺少可核对的进程创建时间，身份不可核实（阶段 identity，未执行）",
+            "Win32=—",
+            Some("identity_unverifiable".into()),
+            None,
+        );
+    }
+    match query_process_times_ex(handle.0) {
+        Ok(times) if times.creation_100ns == exp_ct => {}
+        Ok(_) => {
+            return res.finish(
+                TrimOutcome::Skipped,
+                "identity",
+                "skipped_identity_changed",
+                "跳过",
+                "进程身份已变化（创建时间与计划不一致，阶段 identity，PID 可能已被复用，未执行）",
+                "Win32=—",
+                Some("pid_creation_time_mismatch".into()),
+                None,
+            );
+        }
+        Err(code) => {
+            return res.finish(
+                TrimOutcome::Failed,
+                "identity",
+                "denied",
+                "失败",
+                "读取进程创建时间失败，身份不可核实（阶段 identity，未执行）",
+                &win32_text_for(code),
+                Some(format!("query_process_times_failed:{code}")),
+                (code != 0).then_some(code),
+            );
         }
     }
-
-    let Some(mem) = query_memory_counters(handle.0) else {
-        res.mode = "denied".into();
-        res.error = Some("query_memory_failed".into());
-        return res;
+    let mem = match query_memory_counters_ex(handle.0) {
+        Ok(m) => m,
+        Err(code) => {
+            return res.finish(
+                TrimOutcome::Failed,
+                "query",
+                "denied",
+                "失败",
+                "读取进程内存计数失败（阶段 query，未执行）",
+                &win32_text_for(code),
+                Some(format!("query_memory_failed:{code}")),
+                (code != 0).then_some(code),
+            );
+        }
     };
-    res.ws_before = mem.ws;
-    res.private_before = mem.private_ws;
-    res.shared_before = mem.ws.saturating_sub(mem.private_ws);
-    res.private_commit_before = mem.private_bytes;
-    res.private_commit_after = mem.private_bytes;
-    res.page_faults_before = mem.page_faults;
-    res.page_faults_after = mem.page_faults;
+    let shared = mem.ws.saturating_sub(mem.private_ws);
+    res.ws_before = Some(mem.ws);
+    res.private_before = Some(mem.private_ws);
+    res.shared_before = Some(shared);
+    res.private_commit_before = Some(mem.private_bytes);
+    res.page_faults_before = Some(mem.page_faults);
 
     if !req.bypass_min_ws && mem.ws < req.min_ws_bytes {
-        res.mode = "skipped_small".into();
-        res.ok = false;
-        return res;
+        let reason = format!(
+            "低于最小工作集阈值（{} < {}，阶段 gate）",
+            format_bytes(mem.ws),
+            format_bytes(req.min_ws_bytes)
+        );
+        return res.finish(
+            TrimOutcome::Skipped,
+            "gate",
+            "skipped_small",
+            "策略跳过",
+            &reason,
+            "Win32=—",
+            None,
+            None,
+        );
     }
     if !req.allow_private
-        && let Err(reason) = shared_gate_allows(
+        && let Err(gate) = shared_gate_allows(
             mem.ws,
-            res.shared_before,
+            shared,
             mem.private_ws,
             req.shared_ratio_threshold,
             req.max_safe_private_ws_bytes,
         )
     {
-        res.mode = reason.into();
-        res.ok = false;
-        return res;
+        let reason = if gate == "skipped_private_cap" {
+            format!(
+                "私有工作集超过安全上限（{} > {}，阶段 gate）",
+                format_bytes(mem.private_ws),
+                format_bytes(req.max_safe_private_ws_bytes)
+            )
+        } else {
+            format!(
+                "共享占比低于阈值（{:.1}% < {}%，阶段 gate）",
+                shared_ratio_raw(mem.ws, shared),
+                req.shared_ratio_threshold.min(100)
+            )
+        };
+        return res.finish(
+            TrimOutcome::Skipped,
+            "gate",
+            gate,
+            "策略跳过",
+            &reason,
+            "Win32=—",
+            None,
+            None,
+        );
     }
 
     // SAFETY: handle 有效且带 PROCESS_SET_QUOTA；EmptyWorkingSet 仅作用于该进程工作集。
     let ok = unsafe { EmptyWorkingSet(handle.0) };
     if ok == 0 {
-        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
-        res.mode = "denied".into();
-        res.ok = false;
-        res.error = Some(format!("empty_working_set_failed:{err}"));
-        return res;
+        let code = last_win32_error();
+        let reason = if code == WIN32_ACCESS_DENIED {
+            "EmptyWorkingSet 被拒绝（ERROR_ACCESS_DENIED，阶段 trim）"
+        } else {
+            "EmptyWorkingSet 返回失败（阶段 trim）"
+        };
+        return res.finish(
+            TrimOutcome::Failed,
+            "trim",
+            "denied",
+            "失败",
+            reason,
+            &win32_text_for(code),
+            Some(format!("empty_working_set_failed:{code}")),
+            (code != 0).then_some(code),
+        );
     }
-    res.ok = true;
-    res.mode = if req.allow_private { "full" } else { "shared_dominant" }.into();
-    if let Some(after) = query_memory_counters(handle.0) {
-        res.ws_after = after.ws;
-        res.private_commit_after = after.private_bytes;
-        res.page_faults_after = after.page_faults;
+    let mode = if req.allow_private { "full" } else { "shared_dominant" };
+    match query_memory_counters_ex(handle.0) {
+        Ok(after) => {
+            res.ws_after = Some(after.ws);
+            res.private_commit_after = Some(after.private_bytes);
+            res.page_faults_after = Some(after.page_faults);
+            res.finish(
+                TrimOutcome::Success,
+                "done",
+                mode,
+                "成功",
+                "EmptyWorkingSet 返回成功",
+                "Win32=0",
+                None,
+                Some(0),
+            )
+        }
+        Err(code) => {
+            // API 已成功但后采样失败：仍算成功，但回收量未知（ws_after=None），不得虚报回收量或进入回涨观察
+            res.sample_after_error = (code != 0).then_some(code);
+            let reason = if code != 0 {
+                format!("EmptyWorkingSet 返回成功，但修剪后采样失败（Win32={code}，回收量未知）")
+            } else {
+                "EmptyWorkingSet 返回成功，但修剪后采样失败（回收量未知）".to_string()
+            };
+            res.finish(
+                TrimOutcome::Success,
+                "sample_after",
+                mode,
+                "成功",
+                &reason,
+                "Win32=0",
+                None,
+                Some(0),
+            )
+        }
     }
-    res
 }
 
 // ---------------------------------------------------------------------------
@@ -636,53 +1002,147 @@ mod tests {
         assert!(res.detail.contains("connect_failed"), "detail={}", res.detail);
     }
 
-    #[test]
-    fn trim_process_refuses_protected_pid_and_detects_mismatch() {
-        let req = TrimRequest {
-            pid: 0,
+    fn base_req(pid: u32) -> TrimRequest {
+        TrimRequest {
+            pid,
             expected_name: None,
             expected_creation_time: None,
-            allow_private: true,
+            allow_private: false,
             min_ws_bytes: 0,
             bypass_min_ws: true,
             shared_ratio_threshold: 60,
             max_safe_private_ws_bytes: 0,
-        };
-        let r = trim_process_with(&req);
+        }
+    }
+
+    #[test]
+    fn trim_process_refuses_protected_pid_and_classifies_identity_safely() {
+        // 受保护 PID：真实失败（非法目标），绝不执行
+        let r = trim_process_with(&base_req(0));
         assert!(!r.ok);
+        assert_eq!(r.outcome, TrimOutcome::Failed);
         assert_eq!(r.mode, "denied");
         assert_eq!(r.error.as_deref(), Some("protected_pid"));
+        assert_eq!(r.stage, "validate");
+        assert!(!r.is_permission_denied());
 
-        // 对自身进程传入错误期望名 → 在调 EmptyWorkingSet 前直接拒绝（安全只读）
-        let mismatch = TrimRequest {
-            pid: std::process::id(),
-            expected_name: Some("definitely_not_this_process.exe".into()),
-            expected_creation_time: None,
-            allow_private: false,
-            min_ws_bytes: 0,
-            bypass_min_ws: true,
-            shared_ratio_threshold: 60,
-            max_safe_private_ws_bytes: 0,
-        };
+        // 对自身进程传入错误期望名 → 身份变化（PID 复用）→ 安全跳过，不执行 EmptyWorkingSet（安全只读）
+        let mut mismatch = base_req(std::process::id());
+        mismatch.expected_name = Some("definitely_not_this_process.exe".into());
         let r2 = trim_process_with(&mismatch);
         assert!(!r2.ok);
-        assert_eq!(r2.mode, "denied");
+        assert_eq!(r2.outcome, TrimOutcome::Skipped);
+        assert_eq!(r2.mode, "skipped_identity_changed");
         assert_eq!(r2.error.as_deref(), Some("pid_name_mismatch"));
+        assert_eq!(r2.stage, "identity");
+        assert!(r2.ws_before.is_none() && r2.ws_after.is_none(), "未测不得当 0");
+        assert!(r2.detail.contains("跳过") && r2.detail.contains("身份已变化"), "{}", r2.detail);
+        assert!(!r2.is_permission_denied());
 
-        // 对自身进程传入错误 creation_time → 同样在修剪前拒绝
-        let ct_mismatch = TrimRequest {
-            pid: std::process::id(),
-            expected_name: None,
-            expected_creation_time: Some(1),
-            allow_private: false,
-            min_ws_bytes: 0,
-            bypass_min_ws: true,
-            shared_ratio_threshold: 60,
-            max_safe_private_ws_bytes: 0,
-        };
+        // 对自身进程传入错误 creation_time → 身份变化 → 安全跳过
+        let mut ct_mismatch = base_req(std::process::id());
+        ct_mismatch.expected_creation_time = Some(1);
         let r3 = trim_process_with(&ct_mismatch);
-        assert!(!r3.ok);
-        assert_eq!(r3.mode, "denied");
+        assert_eq!(r3.outcome, TrimOutcome::Skipped);
+        assert_eq!(r3.mode, "skipped_identity_changed");
         assert_eq!(r3.error.as_deref(), Some("pid_creation_time_mismatch"));
+        assert!(!r3.is_permission_denied());
+    }
+
+    #[test]
+    fn trim_refuses_unverifiable_identity_and_reports_confirmed_exit_as_skip() {
+        let me = std::process::id();
+        let h = crate::proc_util::open_query_limited(me).expect("open self");
+        let my_name = crate::proc_util::query_image_name_ex(h.0).expect("own image name");
+        let my_ct = crate::proc_util::query_process_times_ex(h.0).expect("own times").creation_100ns;
+
+        // 映像名正确但缺少创建时间：身份不可核实 → 真实失败，绝不执行
+        let mut unverifiable = base_req(me);
+        unverifiable.expected_name = Some(my_name.clone());
+        let r = trim_process_with(&unverifiable);
+        assert!(!r.ok);
+        assert_eq!(r.outcome, TrimOutcome::Failed);
+        assert_eq!(r.error.as_deref(), Some("identity_unverifiable"));
+        assert_eq!(r.stage, "identity");
+        assert!(!r.is_permission_denied());
+        assert!(r.detail.contains("身份不可核实") && r.detail.contains("未执行"), "{}", r.detail);
+
+        // 已证实的退出：不存在的 PID，OpenProcess 两次都返回 ERROR_INVALID_PARAMETER → 跳过（非失败、非权限拒绝）
+        let mut gone = base_req(0x7FFF_FFF0);
+        gone.expected_name = Some("already_gone.exe".into());
+        gone.expected_creation_time = Some(12345);
+        let rg = trim_process_with(&gone);
+        assert_eq!(rg.outcome, TrimOutcome::Skipped);
+        assert_eq!(rg.mode, "skipped_exited");
+        assert_eq!(rg.stage, "open");
+        assert_eq!(rg.open_errors, vec![WIN32_INVALID_PARAMETER, WIN32_INVALID_PARAMETER]);
+        assert_eq!(rg.win32_code, Some(WIN32_INVALID_PARAMETER));
+        assert!(!rg.is_permission_denied());
+        assert!(rg.detail.contains("进程已退出") && rg.detail.contains("Win32=87"), "{}", rg.detail);
+        assert!(rg.ws_before.is_none() && rg.ws_after.is_none());
+
+        // 只读闸门反例：对自身传入真实身份但最小工作集设为不可达 → 执行期 skipped_small，不调用 EmptyWorkingSet
+        let mut small = base_req(me);
+        small.expected_name = Some(my_name);
+        small.expected_creation_time = Some(my_ct);
+        small.bypass_min_ws = false;
+        small.min_ws_bytes = u64::MAX;
+        let rs = trim_process_with(&small);
+        assert_eq!(rs.outcome, TrimOutcome::Skipped);
+        assert_eq!(rs.mode, "skipped_small");
+        assert_eq!(rs.stage, "gate");
+        assert!(rs.ws_before.is_some_and(|v| v > 0));
+        assert!(rs.ws_after.is_none(), "跳过不得伪造修剪后工作集");
+        assert!(rs.win32_code.is_none());
+        assert!(rs.detail.contains("策略跳过") && rs.detail.contains("阶段 gate"), "{}", rs.detail);
+        assert!(rs.detail.contains("Win32=—") && rs.detail.contains("→未知"), "{}", rs.detail);
+    }
+
+    #[test]
+    fn planning_pass_then_execution_private_cap_is_policy_skip_not_failure() {
+        let mb = 1024 * 1024u64;
+        // 规划时刻：120MiB 中共享 80 / 私有 40 → 通过（66.7% >= 60%，40 <= 64）
+        assert_eq!(shared_gate_allows(120 * mb, 80 * mb, 40 * mb, 60, 64 * mb), Ok(()));
+        // 执行时刻：200MiB 中共享 130 / 私有 70 → 共享占比仍 >= 60%，但私有 70 > 64 触发私有页上限
+        assert_eq!(
+            shared_gate_allows(200 * mb, 130 * mb, 70 * mb, 60, 64 * mb),
+            Err("skipped_private_cap")
+        );
+        // 共享占比不足仍是 skipped_private
+        assert_eq!(
+            shared_gate_allows(200 * mb, 100 * mb, 100 * mb, 60, 64 * mb),
+            Err("skipped_private")
+        );
+    }
+
+    #[test]
+    fn detail_line_is_single_line_sanitized_and_marks_unknown_values() {
+        let dirty = "C:\\secret\\evil\nname\r\t.exe";
+        let clean = sanitize_display_name(dirty);
+        assert_eq!(clean, "evil name .exe");
+        assert!(!clean.contains('\n') && !clean.contains('\r') && !clean.contains('\t'));
+        let long = format!("{}.exe", "a".repeat(120));
+        let s = sanitize_display_name(&long);
+        assert!(s.ends_with('…'));
+        assert!(s.chars().count() <= 49);
+        assert_eq!(sanitize_display_name("\n\r"), "未知名称");
+
+        let line = build_detail(
+            4242,
+            dirty,
+            None,
+            "失败",
+            "打开进程句柄被拒绝（阶段 open）",
+            "Win32=5（重试 Win32=5）",
+            Some(120 * 1024 * 1024),
+            None,
+        );
+        assert!(!line.contains('\n') && !line.contains('\r'), "必须单行: {line:?}");
+        assert!(line.contains("evil name .exe (PID 4242)"), "{line}");
+        assert!(line.contains("会话 未知"), "{line}");
+        assert!(line.contains("阶段 open") && line.contains("Win32=5（重试 Win32=5）"), "{line}");
+        assert!(line.contains("工作集 120.00 MB→未知"), "{line}");
+        assert!(!line.contains("secret"), "不得泄露路径: {line}");
     }
 }
+

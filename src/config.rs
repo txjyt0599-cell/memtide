@@ -109,7 +109,7 @@ fn copy_file_atomic_if_missing(src: &Path, dst: &Path) -> Result<bool, String> {
 
 /// 非便携模式下：逐文件原子迁移旧版 `%APPDATA%\Henry++\Mem Reduct\` 到 `%APPDATA%\MemTide\`。
 ///
-/// 可靠性保证：
+/// 可靠性保证（修复二轮 P2-03）：
 /// - 不以 `memtide.ini` 存在作为迁移完成判据，而是使用独立完成哨兵 `.migrated_from_memreduct.done`；
 /// - 逐文件独立检查、原子复制并校验字节数，**绝不覆盖目标目录中用户已有新配置**；
 /// - 若任意附属文件复制失败则不写哨兵，下次启动自动断点续迁缺失项。

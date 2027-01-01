@@ -15,7 +15,7 @@ pub enum Command {
     Gui,
     Clean { full: bool },
     Help,
-    /// stdio MCP 服务（供外部 AI Agent 调用本机只读状态与受控清理接口）
+    /// stdio MCP 服务（供 agent 调用本机内存接口）
     Mcp,
 }
 

@@ -208,6 +208,11 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 // Win32 进程查询封装
 // ---------------------------------------------------------------------------
 
+/// 最近一次 Win32 调用的错误码（GetLastError）；必须紧跟失败调用读取。
+pub fn last_win32_error() -> u32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32
+}
+
 /// 以指定权限打开进程句柄；失败返回 None。
 pub fn open_process(pid: u32, access: u32) -> Option<OwnedHandle> {
     // SAFETY: OpenProcess 只打开句柄不修改目标进程；失败返回 NULL。
@@ -249,22 +254,40 @@ pub fn list_process_entries() -> Vec<(u32, u32, String)> {
     out
 }
 
-/// `QueryFullProcessImageNameW` 取完整 exe 路径；失败返回空串。
-pub fn query_image_path(handle: HANDLE) -> String {
+/// `QueryFullProcessImageNameW` 取完整 exe 路径；失败返回实际 Win32 错误码（0 表示调用成功但结果异常）。
+pub fn query_image_path_ex(handle: HANDLE) -> Result<String, u32> {
     let mut buf = [0u16; 1024];
     let mut size = buf.len() as u32;
     // SAFETY: handle 有效；buf 为可写 1024×u16 缓冲区。
     let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) };
-    if ok == 0 || size as usize > buf.len() {
-        return String::new();
+    if ok == 0 {
+        return Err(last_win32_error());
     }
-    String::from_utf16_lossy(&buf[..size as usize])
+    if size as usize > buf.len() {
+        return Err(0);
+    }
+    Ok(String::from_utf16_lossy(&buf[..size as usize]))
+}
+
+/// `QueryFullProcessImageNameW` 取完整 exe 路径；失败返回空串。
+pub fn query_image_path(handle: HANDLE) -> String {
+    query_image_path_ex(handle).unwrap_or_default()
+}
+
+/// 取进程文件名（不含路径）；失败保留实际 Win32 错误码，绝不把“读不到”当成空名字蒙混过关。
+pub fn query_image_name_ex(handle: HANDLE) -> Result<String, u32> {
+    let path = query_image_path_ex(handle)?;
+    let name = file_name_of(&path).to_string();
+    if name.is_empty() {
+        Err(0)
+    } else {
+        Ok(name)
+    }
 }
 
 /// 取进程文件名（不含路径）；失败返回空串。
 pub fn query_image_name(handle: HANDLE) -> String {
-    let path = query_image_path(handle);
-    file_name_of(&path).to_string()
+    query_image_name_ex(handle).unwrap_or_default()
 }
 
 /// 进程内存计数（字节与累计缺页次数）。
@@ -294,8 +317,8 @@ pub fn query_io_transfer_bytes(handle: HANDLE) -> Option<u64> {
 }
 
 /// 读内存计数：优先 EX2（含 `PrivateWorkingSetSize`）；老系统未填 EX2 时退回 EX 并用
-/// `PrivateUsage` 作私有工作集保守上界。
-pub fn query_memory_counters(handle: HANDLE) -> Option<MemCounters> {
+/// `PrivateUsage` 作私有工作集保守上界。失败返回实际 Win32 错误码（优先最后一次失败调用的码）。
+pub fn query_memory_counters_ex(handle: HANDLE) -> Result<MemCounters, u32> {
     // SAFETY: POD 全零合法。
     let mut ex2: PROCESS_MEMORY_COUNTERS_EX2 = unsafe { std::mem::zeroed() };
     ex2.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
@@ -307,6 +330,7 @@ pub fn query_memory_counters(handle: HANDLE) -> Option<MemCounters> {
             ex2.cb,
         )
     };
+    let mut ex2_err = 0u32;
     if ok != 0 {
         let ws = ex2.WorkingSetSize as u64;
         // ws == 0（例如刚修剪完）直接认为 EX2 有效，不再浪费一次 EX 兜底调用；
@@ -314,13 +338,15 @@ pub fn query_memory_counters(handle: HANDLE) -> Option<MemCounters> {
         let ex2_filled = ws == 0 || ex2.PrivateWorkingSetSize != 0 || ex2.PrivateUsage == 0;
         if ex2_filled {
             let private_ws = (ex2.PrivateWorkingSetSize as u64).min(ws);
-            return Some(MemCounters {
+            return Ok(MemCounters {
                 ws,
                 private_ws,
                 private_bytes: ex2.PrivateUsage as u64,
                 page_faults: ex2.PageFaultCount,
             });
         }
+    } else {
+        ex2_err = last_win32_error();
     }
     // EX 兜底
     let mut ex: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
@@ -334,16 +360,22 @@ pub fn query_memory_counters(handle: HANDLE) -> Option<MemCounters> {
         )
     };
     if ok == 0 {
-        return None;
+        let ex_err = last_win32_error();
+        return Err(if ex_err != 0 { ex_err } else { ex2_err });
     }
     let ws = ex.WorkingSetSize as u64;
     let private_usage = ex.PrivateUsage as u64;
-    Some(MemCounters {
+    Ok(MemCounters {
         ws,
         private_ws: private_usage.min(ws),
         private_bytes: private_usage,
         page_faults: ex.PageFaultCount,
     })
+}
+
+/// 读内存计数（失败返回 None）；需要保留 Win32 错误码的调用方用 `query_memory_counters_ex`。
+pub fn query_memory_counters(handle: HANDLE) -> Option<MemCounters> {
+    query_memory_counters_ex(handle).ok()
 }
 
 fn filetime_to_u64(ft: &FILETIME) -> u64 {
@@ -357,8 +389,8 @@ pub struct ProcTimes {
     pub cpu_100ns: u64,
 }
 
-/// 查进程创建时间与累计 CPU 时间；失败返回 None。
-pub fn query_process_times(handle: HANDLE) -> Option<ProcTimes> {
+/// 查进程创建时间与累计 CPU 时间；失败保留实际 Win32 错误码。
+pub fn query_process_times_ex(handle: HANDLE) -> Result<ProcTimes, u32> {
     let mut creation: FILETIME = unsafe { std::mem::zeroed() };
     let mut exit: FILETIME = unsafe { std::mem::zeroed() };
     let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
@@ -366,12 +398,17 @@ pub fn query_process_times(handle: HANDLE) -> Option<ProcTimes> {
     // SAFETY: handle 有效，四个输出参数为栈上有效 POD。
     let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
     if ok == 0 {
-        return None;
+        return Err(last_win32_error());
     }
-    Some(ProcTimes {
+    Ok(ProcTimes {
         creation_100ns: filetime_to_u64(&creation),
         cpu_100ns: filetime_to_u64(&kernel).saturating_add(filetime_to_u64(&user)),
     })
+}
+
+/// 查进程创建时间与累计 CPU 时间；失败返回 None。
+pub fn query_process_times(handle: HANDLE) -> Option<ProcTimes> {
+    query_process_times_ex(handle).ok()
 }
 
 /// 当前前台窗口所属 `(pid, exe_name_lower)`；若为 `ApplicationFrameHost.exe` 自动穿透到实际 UWP 子进程。

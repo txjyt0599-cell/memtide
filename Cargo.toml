@@ -1,6 +1,6 @@
 [package]
 name = "memtide"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "MemTide — Modern Rust + CPUI intelligent memory governance, AI workload protection, EcoQoS efficiency & Agent/MCP engine"

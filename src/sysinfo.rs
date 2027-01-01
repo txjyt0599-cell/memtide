@@ -1,4 +1,4 @@
-//! Windows 系统内存信息与动态提权辅助
+//! 系统信息与提权
 //! 内存信息对齐上游 `_app_getmemoryinfo`（物理内存 / 页面文件 / 系统缓存）。
 //! 采集方式与 routine.c `_r_sys_getmemoryinfo` 一致：全部经 ntdll 的 NtQuerySystemInformation，
 //! 不走 GlobalMemoryStatusEx / GetPerformanceInfo（后者口径不同，且 32 位 API 会溢出大内存）。

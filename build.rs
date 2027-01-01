@@ -1,4 +1,5 @@
-// 构建脚本：使用 Windows SDK rc.exe 编译嵌入原创 MemTide 图标、DPI/UTF-8 清单与原生 PE VERSIONINFO。
+// 构建脚本
+// 用 Windows SDK 的 rc.exe 把图标、高 DPI/UTF-8 清单与原生 PE VERSIONINFO 编译为 .res 并嵌入 exe：
 // - 图标 IDI_MAIN = 100，`resources/memtide.ico`（纯代码生成多尺寸潮汐仪表盘图标）
 // - 清单 `1 24 "app.manifest"`（RT_MANIFEST；asInvoker，不做 requireAdministrator——运行时动态提权）
 // - 版本资源 `1 VERSIONINFO`：由 `CARGO_PKG_VERSION` 动态生成，保证主程序名恒定为 `memtide.exe` 时

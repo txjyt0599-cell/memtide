@@ -1040,6 +1040,7 @@ mod tests {
         assert!(xml.contains("<Command>\"C:\\Program Files\\MemTide-中文目录\\R&amp;D\\memtide.exe\"</Command>"));
         assert!(task_xml_matches_exe(&xml, exe));
         assert!(!task_xml_matches_exe(&xml, r"C:\other\memtide.exe"));
+        // 当前用户 SID 查询应返回标准 S-1-... 形式（抗计算机改名）
         assert!(
             current_user_sid().is_some_and(|s| s.starts_with("S-1-")),
             "current_user_sid must resolve valid Windows SID"
@@ -1088,7 +1089,8 @@ mod tests {
         assert!(task_xml_matches_exe(&decode_schtasks_output(xml.as_bytes()), exe));
     }
 
-    /// 计划任务查询失败必须返回 `TaskStatus::QueryError`，绝不坍缩为 `Disabled`。
+    /// 三轮审计 P2-01 回归 #8：
+    /// 计划任务查询失败（如权限不足/RPC不可用/返回异常内容）必须返回 `TaskStatus::QueryError`，绝不坍缩为 `Disabled`。
     #[test]
     fn query_error_never_collapses_to_disabled() {
         let exe = r"C:\Apps\MemTide\memtide.exe";
@@ -1140,7 +1142,9 @@ mod tests {
         assert_eq!(evaluate_task_xml(not_found_zh, exe, false), TaskStatus::Disabled);
     }
 
-    /// 计划任务被禁用、目标路径不符或权限不足 `HighestAvailable` 时，均绝不误报为 `Enabled`。
+    /// 三轮审计 P2-01 回归 #9：
+    /// 计划任务在 Task Scheduler XML 中被设为 `<Enabled>false</Enabled>`（任务整体或登录触发器被禁用）、
+    /// 目标路径指向其他程序或权限不足 HighestAvailable 时，均绝不误报为 `Enabled`。
     #[test]
     fn disabled_task_and_mismatched_config_are_never_reported_as_enabled() {
         let exe = r"C:\Apps\MemTide\memtide.exe";
@@ -1174,7 +1178,7 @@ mod tests {
 
         // 3) 路径指向其他 exe
         assert!(matches!(
-            evaluate_task_xml(QueryXmlResult::Found(valid.clone()), r"C:\Other\memtide.exe", true),
+            evaluate_task_xml(QueryXmlResult::Found(valid.clone()), r"D:\Other\memtide.exe", true),
             TaskStatus::Mismatch(ref msg) if msg.contains("目标路径")
         ));
 

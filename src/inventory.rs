@@ -1,4 +1,4 @@
-//! 只读进程遥测与工作集分类采集
+//! 进程遥测
 //!
 //! 供规则决策引擎、EcoQoS 节流模块与 Agent 接口读取的只读进程快照。
 //! 约定：采样不修改任何进程状态；`Sampler` 保存上次 CPU 时间与 `creation_time`（防 PID 复用）
@@ -120,6 +120,9 @@ pub struct Sampler {
     start: Instant,
     last_tick_ms: Option<u64>,
     states: HashMap<u32, PidState>,
+    /// 仅测试：自起点单调推进的受控时钟；生产构建不包含该字段，仍读 `start.elapsed()`。
+    #[cfg(test)]
+    test_elapsed: Option<std::time::Duration>,
 }
 
 impl Default for Sampler {
@@ -149,6 +152,8 @@ impl Sampler {
             start: Instant::now(),
             last_tick_ms: None,
             states: HashMap::new(),
+            #[cfg(test)]
+            test_elapsed: None,
         }
     }
 
@@ -161,6 +166,12 @@ impl Sampler {
     /// 采集一次只读快照。任何底层调用失败都降级为字段缺省/空串，不 panic、不阻塞。
     pub fn sample(&mut self) -> Inventory {
         let tick_ms = self.start.elapsed().as_millis() as u64;
+        // 仅测试可注入与真实 `elapsed()` 同为 Duration 的单调时间；仍取同一毫秒下取整。
+        #[cfg(test)]
+        let tick_ms = match self.test_elapsed {
+            Some(elapsed) => elapsed.as_millis() as u64,
+            None => tick_ms,
+        };
         let wall_delta_ms = self.last_tick_ms.map_or(0, |last| tick_ms.saturating_sub(last));
         // 若距上次采样不足 MIN_CPU_DELTA_MS，不更新 CPU 基线时间戳，避免 15.6ms 滴答导致假 0%
         let enough_window = self.last_tick_ms.is_none() || wall_delta_ms >= MIN_CPU_DELTA_MS;
@@ -430,7 +441,10 @@ mod tests {
 
     #[test]
     fn sampler_read_only_smoke_and_short_interval_preserves_cpu() {
+        use std::time::Duration;
         let mut s = Sampler::new();
+        // 测试专用单调计时驱动真实 sample()，不靠 sleep 或真实墙钟抢 <50ms。
+        s.test_elapsed = Some(Duration::from_millis(100));
         let inv1 = s.sample();
         assert!(!inv1.processes.is_empty());
         let me = std::process::id();
@@ -440,16 +454,43 @@ mod tests {
         assert!(self_proc.private_ws_bytes <= self_proc.ws_bytes);
         assert_eq!(self_proc.shared_ws_bytes, self_proc.ws_bytes - self_proc.private_ws_bytes);
         assert!(inv1.processes.iter().all(|p| p.cpu_percent == 0.0 && p.idle_seconds == 0));
+        let baseline_cpu = s.states.get(&me).and_then(|st| st.last_cpu_100ns)
+            .expect("首拍应已建立自身 CPU 基线");
 
-        // 注入上一次非零 CPU 并在 <50ms 内再次采样：不得被重置为 0
+        // 注入上一次非零 CPU 与空闲累计。单调钟由 100ms 到 149ms：
+        // 两个入口刻度的整数毫秒差恰为 49（物理间隔同为 49ms），应保留旧值且不推进 last_tick_ms。
         if let Some(st) = s.states.get_mut(&me) {
             st.last_cpu_percent = 42.5;
             st.idle_ms = 5000;
         }
+        s.test_elapsed = Some(Duration::from_millis(149));
         let inv2 = s.sample();
         let p2 = inv2.processes.iter().find(|p| p.pid == me).unwrap();
-        assert_eq!(p2.cpu_percent, 42.5, "短间隔采样应保留上一次 cpu_percent");
-        assert_eq!(p2.idle_seconds, 5, "短间隔采样应保留 idle_seconds");
+        assert_eq!(p2.cpu_percent, 42.5, "49ms 刻度差应先保留上一次 cpu_percent");
+        assert_eq!(p2.idle_seconds, 5, "49ms 刻度差应先保留 idle_seconds");
+        assert_eq!(s.last_tick_ms, Some(100), "不足门槛的短拍不得推进 CPU 基线时间戳");
+        let after_short = s.states.get(&me).expect("短拍后自身状态仍在");
+        assert_eq!(after_short.last_cpu_100ns, Some(baseline_cpu), "短拍不得覆盖 CPU 时间基线");
+
+        // 同一单调钟继续到 150ms。149ms 短拍没有推进 last_tick_ms，因此相对基线累计整数刻度差为 50。
+        // 将前值设为刚观测基线的前一格：50ms 分支若真的重算，会把 last_cpu_100ns 推进到本次实际计数值，
+        // 且 cpu_percent 必须等于按真实 CPU 差与 wall_delta_ms=50 重算的结果（不是沿用注入的 42.5）。
+        let previous_cpu = baseline_cpu.saturating_sub(1);
+        if let Some(st) = s.states.get_mut(&me) {
+            st.last_cpu_100ns = Some(previous_cpu);
+        }
+        s.test_elapsed = Some(Duration::from_millis(150));
+        let inv_advance = s.sample();
+        let p_advance = inv_advance.processes.iter().find(|p| p.pid == me).unwrap();
+        let after_advance = s.states.get(&me).expect("推进采样后自身状态仍在");
+        let now_cpu = after_advance.last_cpu_100ns.expect("50ms 分支应写入本次实际 CPU 计数值");
+        assert_eq!(s.last_tick_ms, Some(150), "50ms 刻度差应推进 CPU 基线时间戳");
+        assert_eq!(s.last_tick_ms.unwrap() - 100, MIN_CPU_DELTA_MS, "此处整数刻度差恰等于门槛 50");
+        let delta_cpu = now_cpu.saturating_sub(previous_cpu);
+        let expected = cpu_percent_from(delta_cpu, MIN_CPU_DELTA_MS, s.cpu_count);
+        assert_eq!(p_advance.cpu_percent, expected, "50ms 刻度差必须按实际 CPU 差值重算 cpu_percent");
+        assert_eq!(after_advance.last_cpu_percent, expected, "重算结果应回写为下一次短拍的保留值");
+        assert!(now_cpu >= previous_cpu, "实际 CPU 计数值不得小于已观测基线的前一格");
 
         // 模拟 PID 复用：把状态表里的 creation_time 改成不同值，再采样应清零 idle_ms
         if let Some(st) = s.states.get_mut(&me) {
@@ -459,5 +500,37 @@ mod tests {
         let inv3 = s.sample();
         let p3 = inv3.processes.iter().find(|p| p.pid == me).unwrap();
         assert_eq!(p3.idle_seconds, 0, "PID 复用（creation_time 变化）必须清零 idle_seconds");
+    }
+
+    #[test]
+    fn sampler_advance_gate_uses_integer_millisecond_ticks_not_exact_physical_duration() {
+        use std::time::Duration;
+        let mut s = Sampler::new();
+        // 真实起点 elapsed 的毫秒刻度和测试注入一样取 floor。t1=100.100ms -> 刻度100。
+        s.test_elapsed = Some(Duration::from_micros(100_100));
+        let _first = s.sample();
+        let me = std::process::id();
+        let baseline_cpu = s.states.get(&me).and_then(|st| st.last_cpu_100ns)
+            .expect("首拍应已建立自身 CPU 基线");
+        if let Some(st) = s.states.get_mut(&me) {
+            st.last_cpu_percent = 42.5;
+            st.idle_ms = 5000;
+        }
+        // t2=150.000ms -> 刻度150：整数刻度差50达到门槛，但物理间隔只有49.900ms（<50ms）。
+        let t1 = Duration::from_micros(100_100);
+        let t2 = Duration::from_micros(150_000);
+        assert_eq!(t1.as_millis(), 100);
+        assert_eq!(t2.as_millis(), 150);
+        assert_eq!((t2 - t1).as_micros(), 49_900);
+        assert!((t2 - t1) < Duration::from_millis(50));
+        s.test_elapsed = Some(t2);
+        let inv = s.sample();
+        let p = inv.processes.iter().find(|p| p.pid == me).unwrap();
+        assert_eq!(s.last_tick_ms, Some(150), "门槛比较的是整数毫秒刻度差，不是精确 Duration");
+        let after = s.states.get(&me).expect("推进采样后自身状态仍在");
+        let now_cpu = after.last_cpu_100ns.expect("达到整数刻度门槛后应写入本次实际 CPU 计数值");
+        let expected = cpu_percent_from(now_cpu.saturating_sub(baseline_cpu), 150 - 100, s.cpu_count);
+        assert_eq!(p.cpu_percent, expected, "整数刻度差达50即按实际 CPU 差重算，即便物理间隔49.9ms");
+        // 若实现错误地按物理 Duration<50ms 走保留分支，p.cpu_percent 会是42.5且 last_tick_ms 仍为100，上面断言会失败。
     }
 }

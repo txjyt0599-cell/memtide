@@ -10,11 +10,369 @@ use crate::guard::hosts::{
     self, AD_USER_RULES_TEMPLATE, DomainGuardEngine, HostsGuardConfig, MAX_HOSTS_DOMAINS,
 };
 use crate::guard::popup::{self, PopupAction, PopupGuardConfig, PopupGuardMode, PopupRule};
+use crate::guard::{self, GuardSnapshot};
 use crate::policy::StatusSnapshot;
 use crate::proc_util::{unix_ms, unix_secs};
 
 use super::drawers::DrawerAction;
 use super::main_window;
+
+/// 托盘、底栏与抽屉共用的语义色级：只表达核验后的状态，不从配置开关猜测“生效”。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardLevel {
+    Off,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+}
+
+impl GuardLevel {
+    pub fn tone(self) -> Tone {
+        match self {
+            Self::Off => Tone::Neutral,
+            Self::Accent => Tone::Accent,
+            Self::Success => Tone::Success,
+            Self::Warning => Tone::Warning,
+            Self::Danger => Tone::Danger,
+        }
+    }
+
+    pub fn color(self, t: &cpui::Theme) -> cpui::Color {
+        match self {
+            Self::Off => t.muted_foreground,
+            Self::Accent => t.accent,
+            Self::Success => t.success,
+            Self::Warning => t.warning,
+            Self::Danger => t.danger,
+        }
+    }
+}
+
+/// 域名拦截的统一展示状态（DNS 与 Hosts 双引擎）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DomainDisplayKind {
+    Disabled,
+    DnsPending,
+    DnsStarting,
+    DnsStopping,
+    DnsListening,
+    DnsTakeover,
+    DnsFailed,
+    DnsFailedOldRunning,
+    DnsRestorePending,
+    HostsActive,
+    HostsPending,
+    HostsFailed,
+    HostsResidual,
+}
+
+impl DomainDisplayKind {
+    /// 真正经核验在拦截的状态；待启动/故障/仅监听都不算“已接管生效”。
+    pub fn is_effective(self) -> bool {
+        matches!(self, Self::DnsTakeover | Self::HostsActive)
+    }
+
+}
+
+/// 由 GuardSnapshot 同源派生的域名守护状态，供托盘、底栏与抽屉共享。
+#[derive(Debug, Clone)]
+pub struct DomainGuardStatus {
+    pub kind: DomainDisplayKind,
+    /// 抽屉内徽章（可带监听端口）。
+    pub badge: String,
+    /// 托盘/底栏短签（宽度受限，不显示未经核验的拦截数）。
+    pub short: String,
+    pub level: GuardLevel,
+    /// 仅当次故障/待恢复时给出；pending/starting 不把旧错当新错显示。
+    pub error: Option<String>,
+}
+
+impl DomainGuardStatus {
+    /// 带状态前缀的故障文案（抽屉告警与证据共用），明确区分“新配置失败，旧配置运行”。
+    pub fn error_text(&self) -> Option<String> {
+        let err = self.error.as_ref()?;
+        let prefix = match self.kind {
+            DomainDisplayKind::DnsFailedOldRunning => "新配置失败（旧配置仍运行）",
+            DomainDisplayKind::DnsRestorePending => "DNS 恢复未完成",
+            DomainDisplayKind::HostsResidual => "Hosts 托管段待还原",
+            _ => "当前未生效",
+        };
+        Some(format!("{prefix}：{err}"))
+    }
+}
+
+/// 拒绝把旧规则数/旧生效域数当成当前成功。顺序：待恢复 > 当次失败 > 核验后的运行态。
+pub fn domain_guard_status(g: &GuardSnapshot) -> DomainGuardStatus {
+    let err = g.dns_last_error.clone();
+    if g.dns_restore_partial {
+        let running = g.dns_running;
+        return DomainGuardStatus {
+            kind: DomainDisplayKind::DnsRestorePending,
+            badge: if running { "恢复未完成".to_string() } else { "DNS 待恢复".to_string() },
+            short: if running { "恢复未完成".to_string() } else { "DNS未恢复".to_string() },
+            level: GuardLevel::Danger,
+            error: Some(err.unwrap_or_else(|| {
+                "存在未完成的网卡 DNS 恢复（保留待恢复备份，请以管理员身份重试紧急恢复）".to_string()
+            })),
+        };
+    }
+    if g.domain_engine == DomainGuardEngine::Hosts {
+        return hosts_domain_status(g);
+    }
+    let running = g.dns_running;
+    let takeover = running && g.dns_takeover_active;
+    let port = g.dns_listen_port;
+    let failed_msg = |fallback: &str| Some(err.clone().unwrap_or_else(|| fallback.to_string()));
+    let takeover_state = || DomainGuardStatus {
+        kind: DomainDisplayKind::DnsTakeover,
+        badge: format!("已接管 :{port}"),
+        short: "已接管".to_string(),
+        level: GuardLevel::Success,
+        error: None,
+    };
+    let listening_state = || DomainGuardStatus {
+        kind: DomainDisplayKind::DnsListening,
+        badge: format!("仅监听 :{port}"),
+        short: "仅监听".to_string(),
+        level: GuardLevel::Accent,
+        error: None,
+    };
+    let failed_state = || DomainGuardStatus {
+        kind: DomainDisplayKind::DnsFailed,
+        badge: "DNS 未生效".to_string(),
+        short: "DNS未生效".to_string(),
+        level: GuardLevel::Danger,
+        error: failed_msg("DNS 守护尚未通过监听就绪与接管核验，当前未生效"),
+    };
+    match g.dns_phase.trim().to_ascii_lowercase().as_str() {
+        "failed" => {
+            if running {
+                DomainGuardStatus {
+                    kind: DomainDisplayKind::DnsFailedOldRunning,
+                    badge: "新配置失败".to_string(),
+                    short: "新配置失败".to_string(),
+                    level: GuardLevel::Danger,
+                    error: failed_msg(if takeover {
+                        "新配置未通过核验，旧配置仍在运行并接管 DNS"
+                    } else {
+                        "新配置未通过核验，旧配置仍在仅监听运行"
+                    }),
+                }
+            } else {
+                failed_state()
+            }
+        }
+        "pending" => DomainGuardStatus {
+            kind: DomainDisplayKind::DnsPending,
+            badge: "待启动".to_string(),
+            short: "待启动".to_string(),
+            level: GuardLevel::Warning,
+            error: None,
+        },
+        "starting" => DomainGuardStatus {
+            kind: DomainDisplayKind::DnsStarting,
+            badge: "启动中".to_string(),
+            short: "启动中".to_string(),
+            level: GuardLevel::Warning,
+            error: None,
+        },
+        "stopping" => DomainGuardStatus {
+            kind: DomainDisplayKind::DnsStopping,
+            badge: "停止中".to_string(),
+            short: "停止中".to_string(),
+            level: GuardLevel::Warning,
+            error: None,
+        },
+        "listening" => {
+            if !running {
+                failed_state()
+            } else if takeover {
+                takeover_state()
+            } else {
+                listening_state()
+            }
+        }
+        "takeover" => {
+            if running && takeover {
+                takeover_state()
+            } else if running {
+                listening_state()
+            } else {
+                failed_state()
+            }
+        }
+        "disabled" => {
+            if running {
+                DomainGuardStatus {
+                    kind: DomainDisplayKind::DnsStopping,
+                    badge: "停止中".to_string(),
+                    short: "停止中".to_string(),
+                    level: GuardLevel::Warning,
+                    error: None,
+                }
+            } else {
+                DomainGuardStatus {
+                    kind: DomainDisplayKind::Disabled,
+                    badge: "已关闭".to_string(),
+                    short: "已关闭".to_string(),
+                    level: GuardLevel::Off,
+                    error: None,
+                }
+            }
+        }
+        _ => {
+            // 兼容旧快照/空阶段串：只看运行时自检结果，不用配置开关注水。
+            if running {
+                if takeover { takeover_state() } else { listening_state() }
+            } else if err.is_some() {
+                failed_state()
+            } else if g.dns_intent_enabled || g.hosts_enabled {
+                DomainGuardStatus {
+                    kind: DomainDisplayKind::DnsPending,
+                    badge: "待启动".to_string(),
+                    short: "待启动".to_string(),
+                    level: GuardLevel::Warning,
+                    error: None,
+                }
+            } else {
+                DomainGuardStatus {
+                    kind: DomainDisplayKind::Disabled,
+                    badge: "已关闭".to_string(),
+                    short: "已关闭".to_string(),
+                    level: GuardLevel::Off,
+                    error: None,
+                }
+            }
+        }
+    }
+}
+
+fn hosts_domain_status(g: &GuardSnapshot) -> DomainGuardStatus {
+    if g.hosts_enabled {
+        if let Some(err) = &g.hosts_last_error {
+            return DomainGuardStatus {
+                kind: DomainDisplayKind::HostsFailed,
+                badge: "Hosts 未生效".to_string(),
+                short: "Hosts未生效".to_string(),
+                level: GuardLevel::Danger,
+                error: Some(err.clone()),
+            };
+        }
+        if g.hosts_active_domains == 0 {
+            return DomainGuardStatus {
+                kind: DomainDisplayKind::HostsPending,
+                badge: "Hosts 待生效".to_string(),
+                short: "待生效".to_string(),
+                level: GuardLevel::Warning,
+                error: None,
+            };
+        }
+        return DomainGuardStatus {
+            kind: DomainDisplayKind::HostsActive,
+            badge: format!("Hosts 生效 {} 域", fmt_count(g.hosts_active_domains as u64)),
+            short: format!("{}域", fmt_count(g.hosts_active_domains as u64)),
+            level: GuardLevel::Success,
+            error: None,
+        };
+    }
+    if g.hosts_active_domains > 0 {
+        DomainGuardStatus {
+            kind: DomainDisplayKind::HostsResidual,
+            badge: "有托管残留".to_string(),
+            short: "有残留".to_string(),
+            level: GuardLevel::Warning,
+            error: Some("系统 hosts 中仍有 MemTide 托管段未还原".to_string()),
+        }
+    } else {
+        DomainGuardStatus {
+            kind: DomainDisplayKind::Disabled,
+            badge: "已关闭".to_string(),
+            short: "已关闭".to_string(),
+            level: GuardLevel::Off,
+            error: None,
+        }
+    }
+}
+
+/// 将 Unix 秒时间戳格式化为可读 UTC 时间（零新增依赖，复用 `log::LocalTime::from_unix_utc`）。
+pub(crate) fn format_unix_utc(secs: i64) -> String {
+    if secs <= 0 {
+        return "暂无".to_string();
+    }
+    let dt = crate::log::LocalTime::from_unix_utc(secs);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
+}
+
+/// P1-10：在 `LocalDns` 模式下，当内存 `dns_last_error` 为空但磁盘持久化 `hosts_last_error` 非空时
+/// （如进程重启后首轮尝试完成前），提取弱提示文案，避免重启后看不到上次记录的失败原因。
+fn persisted_last_error(g: &GuardSnapshot) -> Option<&str> {
+    if g.domain_engine != DomainGuardEngine::LocalDns || g.dns_running || g.dns_last_error.is_some()
+    {
+        return None;
+    }
+    g.hosts_last_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// 与 `guard::apply_listen_only_fallback_intent` 一致的目标仅监听端口（原 0/53 改为 15353，自定端口保留）。
+fn listen_only_target_port(current_port: u16) -> u16 {
+    if current_port == 0 || current_port == dns::DEFAULT_DNS_PORT {
+        guard::LISTEN_ONLY_FALLBACK_PORT
+    } else {
+        current_port
+    }
+}
+
+/// 是否在错误区域展示一键兼容降级按钮（改用 Hosts / 仅监听 15353）。
+fn should_show_dns_fallback(
+    g: &GuardSnapshot,
+    ui_dns_mode: bool,
+    ui_takeover: bool,
+    ds_error: Option<&str>,
+    prev_error: Option<&str>,
+) -> bool {
+    if !ui_dns_mode {
+        return false;
+    }
+    if g.dns_fallback_suggested {
+        return true;
+    }
+    ui_takeover
+        && !g.dns_takeover_active
+        && ds_error
+            .or(prev_error)
+            .is_some_and(dns::is_loopback_sport53_blocked_error)
+}
+
+/// 当前权限/开关下是否应立刻把新意图交给后台 apply（不具备条件时只保存为待启动意图）。
+fn can_apply_now(cfg: &HostsGuardConfig, elevated: bool) -> bool {
+    cfg.enabled
+        && match cfg.engine {
+            DomainGuardEngine::LocalDns => !cfg.dns_takeover_system || elevated,
+            DomainGuardEngine::Hosts => elevated,
+        }
+}
+
+/// 保存意图：不等待任何慢操作；失败时返回错误给调用点回滚与提示。
+fn save_intent_checked(cfg: &HostsGuardConfig, actions: &mut Vec<DrawerAction>, what: &str) -> bool {
+    match guard::save_intent(cfg) {
+        Ok(()) => true,
+        Err(e) => {
+            actions.push(DrawerAction::Toast {
+                title: format!("保存{what}失败"),
+                desc: Some(e),
+                tone: Tone::Danger,
+            });
+            false
+        }
+    }
+}
 
 /// 「守护」抽屉的双向绑定状态（含表单草稿与异步执行态）。
 #[derive(Debug, Clone)]
@@ -24,6 +382,7 @@ pub struct GuardUiState {
     pub hosts_busy: bool,
     pub picker_countdown: Option<u8>,
     pub dns_port_text: String,
+    pub http_proxy_port_text: String,
 
     // 新增弹窗规则草稿（可由 3 秒指针抓窗自动回填）
     pub new_popup_name: String,
@@ -44,12 +403,14 @@ impl GuardUiState {
     pub fn load() -> Self {
         let hosts_cfg = hosts::load_config();
         let dns_port_text = hosts_cfg.dns_listen_port.to_string();
+        let http_proxy_port_text = hosts_cfg.http_proxy_port.to_string();
         Self {
             popup_cfg: popup::load_config(),
             hosts_cfg,
             hosts_busy: false,
             picker_countdown: None,
             dns_port_text,
+            http_proxy_port_text,
             new_popup_name: String::new(),
             new_popup_exe: String::new(),
             new_popup_class: String::new(),
@@ -149,6 +510,11 @@ pub fn render_guard_tab(
     let g = &snap.guard;
     let is_dns_mode = st.hosts_cfg.engine == DomainGuardEngine::LocalDns;
 
+    // P1-8：检测到非提权启动残留的孤儿 `dns_backup.json` 时，在抽屉顶部显示醒目 Danger 告警条。
+    if let Some(ref warn) = g.orphan_backup_warning {
+        ui.alert(warn).danger();
+    }
+
     // ── 顶部直观三列拦截统计仪表卡 ──
     let (pop_badge, pop_tone) = if !st.popup_cfg.enabled {
         ("已关闭".to_string(), Tone::Neutral)
@@ -157,24 +523,13 @@ pub fn render_guard_tab(
     } else {
         ("拦截中".to_string(), Tone::Success)
     };
+    // 状态与核验结果同源：仅在途请求显示“处理中”，否则严格按 GuardSnapshot 派生，
+    // 弹窗开启或旧草稿里的 enabled/错误字段都不能把 DNS 失败染成绿色。
+    let ds = domain_guard_status(g);
     let (domain_badge, domain_tone) = if st.hosts_busy {
         ("处理中…".to_string(), Tone::Warning)
-    } else if is_dns_mode {
-        if g.dns_running && g.dns_takeover_active {
-            (format!("127.0.0.1:{}", g.dns_listen_port), Tone::Success)
-        } else if g.dns_running {
-            (format!("仅监听 :{}", g.dns_listen_port), Tone::Accent)
-        } else if st.hosts_cfg.enabled {
-            ("待启动".to_string(), Tone::Warning)
-        } else {
-            ("已关闭".to_string(), Tone::Neutral)
-        }
-    } else if st.hosts_cfg.enabled {
-        ("Hosts 生效".to_string(), Tone::Success)
-    } else if g.hosts_active_domains > 0 {
-        ("有托管残留".to_string(), Tone::Warning)
     } else {
-        ("已关闭".to_string(), Tone::Neutral)
+        (ds.badge.clone(), ds.level.tone())
     };
 
     ui.column()
@@ -225,23 +580,26 @@ pub fn render_guard_tab(
                 );
 
                 if is_dns_mode {
-                    let roots = if g.dns_loaded_pruned_roots > 0 {
-                        g.dns_loaded_pruned_roots
+                    // 未运行时不回落到历史生效域数，也不拿旧计数撑出“正在生效”的大数字。
+                    let (roots_text, sub, roots_color) = if g.dns_running {
+                        let roots = if g.dns_loaded_pruned_roots > 0 {
+                            g.dns_loaded_pruned_roots
+                        } else {
+                            g.dns_loaded_raw_rules
+                        };
+                        (
+                            fmt_count(roots as u64),
+                            format!("原 {} · <0.1ms", fmt_compact_cn(g.dns_loaded_raw_rules)),
+                            t.success,
+                        )
                     } else {
-                        g.hosts_active_domains
+                        (
+                            "—".to_string(),
+                            format!("已启 {} 个规则库 · 未运行", g.hosts_sources_enabled),
+                            t.foreground,
+                        )
                     };
-                    let sub = if g.dns_running {
-                        format!("原 {} · <0.1ms", fmt_compact_cn(g.dns_loaded_raw_rules))
-                    } else {
-                        format!("已启 {} 个规则库", g.hosts_sources_enabled)
-                    };
-                    counter_tile(
-                        ui,
-                        "DNS 规则根域",
-                        &fmt_count(roots as u64),
-                        &sub,
-                        if g.dns_running { t.success } else { t.foreground },
-                    );
+                    counter_tile(ui, "DNS 规则根域", &roots_text, &sub, roots_color);
                 } else {
                     counter_tile(
                         ui,
@@ -277,6 +635,18 @@ pub fn render_guard_tab(
                     }
                 });
 
+            // P1-10：状态栏补充渲染 `last_applied_unix`（以及本次错误时间），无依赖 UTC 可读格式。
+            let applied_line = if g.dns_last_error.is_some() && g.dns_last_error_unix > 0 {
+                format!(
+                    "上次应用：{} · 本次失败：{}",
+                    format_unix_utc(g.hosts_last_applied_unix),
+                    format_unix_utc(g.dns_last_error_unix)
+                )
+            } else {
+                format!("上次应用：{}", format_unix_utc(g.hosts_last_applied_unix))
+            };
+            ui.text(applied_line).text_sm().muted().mono();
+
             let footer_hint = if is_dns_mode {
                 "纯标准库本地 DNS 过滤（零代理/零证书）：30 万+ 域 <0.05ms 内存查表、不写大 Hosts，实时拦截次数跨重启保留。"
             } else {
@@ -308,10 +678,24 @@ pub fn render_guard_tab(
                     );
                 })
             {
+                let prev_engine = st.hosts_cfg.engine;
                 st.hosts_cfg.engine = engine;
-                let _ = hosts::save_config(&st.hosts_cfg);
-                if st.hosts_cfg.enabled {
-                    actions.push(DrawerAction::GuardApplyHosts);
+                if save_intent_checked(&st.hosts_cfg, actions, "引擎设置") {
+                    // 引擎切换可能需要在途的旧引擎停止/还原：即使总开关已关，只要旧服务或托管段仍在也走统一协调入口。
+                    let need_apply = st.hosts_cfg.enabled
+                        || g.dns_running
+                        || g.hosts_active_domains > 0;
+                    if need_apply {
+                        actions.push(DrawerAction::GuardApplyHosts);
+                    } else if prev_engine != engine {
+                        actions.push(DrawerAction::Toast {
+                            title: "已切换拦截引擎（未启用）".to_string(),
+                            desc: None,
+                            tone: Tone::Neutral,
+                        });
+                    }
+                } else {
+                    st.hosts_cfg.engine = prev_engine;
                 }
             }
 
@@ -324,8 +708,108 @@ pub fn render_guard_tab(
                 };
                 ui.alert(warn).warning();
             }
-            if let Some(ref err) = st.hosts_cfg.last_apply_error {
-                ui.alert(format!("最近应用失败：{err}")).danger();
+            // 只展示快照里的当次故障/待恢复；草稿里的旧 last_apply_error 在成功后必须消失。
+            let current_err_text = ds.error_text();
+            if let Some(text) = current_err_text.as_deref() {
+                ui.alert(text).danger();
+            }
+            // P1-10：重启后内存 `dns_last_error` 为空但磁盘持久化 `hosts_last_error` 非空时弱提示。
+            let prev_err = if current_err_text.is_none() {
+                persisted_last_error(g)
+            } else {
+                None
+            };
+            if let Some(prev) = prev_err {
+                ui.row()
+                    .w_fill()
+                    .px(9)
+                    .py(6)
+                    .bg(t.muted)
+                    .border(1, t.border)
+                    .rounded_sm()
+                    .children(|ui| {
+                        ui.text(format!("上次记录的错误：{prev}"))
+                            .text_sm()
+                            .muted();
+                    });
+            }
+            // 一键兼容降级按钮：仅在显式点击时切换，绝不自动静默切换用户引擎。
+            // 注：`ui/drawers.rs` 与 `ui/app.rs` 在本轮白名单外，按钮复用 `guard::apply_*_intent`
+            // （与 `switch_to_hosts_engine` / `switch_to_listen_only_fallback` 同源），保存意图后经
+            // 既有 `DrawerAction::GuardApplyHosts` -> UI 后台线程 -> `guard::apply_dns` 串行 worker 执行。
+            if should_show_dns_fallback(
+                g,
+                is_dns_mode,
+                st.hosts_cfg.dns_takeover_system,
+                ds.error.as_deref(),
+                prev_err,
+            ) {
+                ui.column()
+                    .w_fill()
+                    .p(9)
+                    .gap(7)
+                    .bg(t.surface)
+                    .border(1, t.border)
+                    .rounded_md()
+                    .children(|ui| {
+                        ui.text("检测到本机回环 53 端口可能受阻（不会自动切换），可选兼容模式：")
+                            .text_sm()
+                            .font_medium();
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            if ui
+                                .button("改用 Hosts 拦截（无端口冲突）")
+                                .icon(IconName::Shield)
+                                .outline()
+                                .small()
+                                .disabled(st.hosts_busy || !snap.elevated)
+                                .w_fill()
+                                .clicked()
+                            {
+                                let prev_cfg = st.hosts_cfg.clone();
+                                guard::apply_hosts_engine_intent(&mut st.hosts_cfg);
+                                if save_intent_checked(&st.hosts_cfg, actions, "Hosts 拦截模式")
+                                {
+                                    actions.push(DrawerAction::GuardApplyHosts);
+                                } else {
+                                    st.hosts_cfg = prev_cfg;
+                                }
+                            }
+                            let hosts_cap = if snap.elevated {
+                                "精确域名 ≤10,000、无端口 53 冲突、零加速器影响"
+                            } else {
+                                "精确域名 ≤10,000、无端口 53 冲突、零加速器影响（需先点击顶栏「提权运行」）"
+                            };
+                            ui.text(hosts_cap).text_sm().muted();
+                        });
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            let target_port = listen_only_target_port(st.hosts_cfg.dns_listen_port);
+                            let listen_label = format!("仅监听 {target_port}（配合代理上游）");
+                            if ui
+                                .button(&listen_label)
+                                .icon(IconName::Zap)
+                                .outline()
+                                .small()
+                                .disabled(st.hosts_busy)
+                                .w_fill()
+                                .clicked()
+                            {
+                                let prev_cfg = st.hosts_cfg.clone();
+                                let prev_port_text = st.dns_port_text.clone();
+                                guard::apply_listen_only_fallback_intent(&mut st.hosts_cfg);
+                                st.dns_port_text = st.hosts_cfg.dns_listen_port.to_string();
+                                let save_label = format!("仅监听 {target_port} 模式");
+                                if save_intent_checked(&st.hosts_cfg, actions, &save_label) {
+                                    actions.push(DrawerAction::GuardApplyHosts);
+                                } else {
+                                    st.hosts_cfg = prev_cfg;
+                                    st.dns_port_text = prev_port_text;
+                                }
+                            }
+                            ui.text("全量通配规则 + 实时计数，不改系统 DNS，需配合 Clash/Mihomo 等上游")
+                                .text_sm()
+                                .muted();
+                        });
+                    });
             }
 
             // 域名过滤总开关
@@ -336,11 +820,19 @@ pub fn render_guard_tab(
             };
             if ui
                 .switch(&mut st.hosts_cfg.enabled, main_switch_label)
-                .disabled((needs_admin && !snap.elevated) || st.hosts_busy)
+                .disabled(needs_admin && !snap.elevated)
                 .changed()
             {
-                let _ = hosts::save_config(&st.hosts_cfg);
-                actions.push(DrawerAction::GuardApplyHosts);
+                if st.hosts_cfg.enabled {
+                    if save_intent_checked(&st.hosts_cfg, actions, "守护开关") {
+                        actions.push(DrawerAction::GuardApplyHosts);
+                    } else {
+                        st.hosts_cfg.enabled = false;
+                    }
+                } else {
+                    // 停用不预先把 enabled=false 落盘：clear_guard 仅在最终核验停止/还原成功后提交关闭意图。
+                    actions.push(DrawerAction::GuardClearHosts);
+                }
             }
 
             if is_dns_mode {
@@ -350,19 +842,28 @@ pub fn render_guard_tab(
                         &mut st.hosts_cfg.dns_takeover_system,
                         "自动接管物理网卡 DNS → 127.0.0.1（自动跳过 Clash/TUN 虚拟网卡）",
                     )
-                    .disabled(st.hosts_busy)
                     .changed()
                 {
+                    let prev_takeover = !st.hosts_cfg.dns_takeover_system;
+                    let prev_port = st.hosts_cfg.dns_listen_port;
+                    let prev_port_text = st.dns_port_text.clone();
                     if st.hosts_cfg.dns_takeover_system {
                         st.hosts_cfg.dns_listen_port = dns::DEFAULT_DNS_PORT;
                         st.dns_port_text = dns::DEFAULT_DNS_PORT.to_string();
                     } else if st.hosts_cfg.dns_listen_port == dns::DEFAULT_DNS_PORT {
-                        st.hosts_cfg.dns_listen_port = 5353;
-                        st.dns_port_text = "5353".to_string();
+                        st.hosts_cfg.dns_listen_port = guard::LISTEN_ONLY_FALLBACK_PORT;
+                        st.dns_port_text = guard::LISTEN_ONLY_FALLBACK_PORT.to_string();
                     }
-                    let _ = hosts::save_config(&st.hosts_cfg);
-                    if st.hosts_cfg.enabled && (!st.hosts_cfg.dns_takeover_system || snap.elevated) {
-                        actions.push(DrawerAction::GuardApplyHosts);
+                    if save_intent_checked(&st.hosts_cfg, actions, "网卡接管设置") {
+                        if st.hosts_cfg.enabled
+                            && (!st.hosts_cfg.dns_takeover_system || snap.elevated)
+                        {
+                            actions.push(DrawerAction::GuardApplyHosts);
+                        }
+                    } else {
+                        st.hosts_cfg.dns_takeover_system = prev_takeover;
+                        st.hosts_cfg.dns_listen_port = prev_port;
+                        st.dns_port_text = prev_port_text;
                     }
                 }
 
@@ -387,7 +888,17 @@ pub fn render_guard_tab(
                         .icon(IconName::Zap)
                         .outline()
                         .small()
-                        .disabled((st.hosts_cfg.dns_takeover_system && !snap.elevated) || st.hosts_busy)
+                        .disabled(
+                            !st.hosts_cfg.enabled
+                                || (st.hosts_cfg.dns_takeover_system && !snap.elevated),
+                        )
+                        .tooltip(if !st.hosts_cfg.enabled {
+                            "请先启用上方本地 DNS 广告拦截开关"
+                        } else if st.hosts_cfg.dns_takeover_system && !snap.elevated {
+                            "自动接管系统 DNS 需要管理员权限"
+                        } else {
+                            "重新编译并热重载当前规则"
+                        })
                         .clicked()
                     {
                         actions.push(DrawerAction::GuardApplyHosts);
@@ -399,7 +910,7 @@ pub fn render_guard_tab(
                         .icon(IconName::Shield)
                         .outline()
                         .small()
-                        .disabled(!snap.elevated || st.hosts_busy)
+                        .disabled(!snap.elevated)
                         .w_fill()
                         .clicked()
                     {
@@ -491,7 +1002,147 @@ pub fn render_guard_tab(
                 ))
                 .children(|ui| {
                     ui.column().w_fill().gap(8).children(|ui| {
-                        ui.text("快捷切换上游 DNS（用于正常域名转发，自动防自身回环）：")
+                        // 上游协议：普通 UDP vs 加密 DoH（HTTPS 443）
+                        ui.row()
+                            .w_fill()
+                            .justify_between()
+                            .items_center()
+                            .gap(8)
+                            .children(|ui| {
+                                ui.text("上游协议").text_sm().muted();
+                                let mut proto = st.hosts_cfg.dns_upstream_protocol;
+                                if ui
+                                    .segmented(&mut proto)
+                                    .small()
+                                    .aria_label("DNS 上游协议")
+                                    .children(|g| {
+                                        g.item(hosts::DnsUpstreamProtocol::Udp, "普通 UDP");
+                                        g.item(
+                                            hosts::DnsUpstreamProtocol::Doh,
+                                            "加密 DoH（HTTPS 443）",
+                                        );
+                                    })
+                                {
+                                    let prev_proto = st.hosts_cfg.dns_upstream_protocol;
+                                    let prev_url = st.hosts_cfg.dns_doh_url.clone();
+                                    st.hosts_cfg.dns_upstream_protocol = proto;
+                                    if proto == hosts::DnsUpstreamProtocol::Doh {
+                                        match guard::doh::validate_doh_url(&st.hosts_cfg.dns_doh_url) {
+                                            Ok(norm) => st.hosts_cfg.dns_doh_url = norm,
+                                            Err(e) => {
+                                                st.hosts_cfg.dns_upstream_protocol = prev_proto;
+                                                st.hosts_cfg.dns_doh_url = prev_url;
+                                                actions.push(DrawerAction::Toast {
+                                                    title: "DoH 地址无效".to_string(),
+                                                    desc: Some(e),
+                                                    tone: Tone::Danger,
+                                                });
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    if save_intent_checked(&st.hosts_cfg, actions, "上游协议") {
+                                        if can_apply_now(&st.hosts_cfg, snap.elevated) {
+                                            actions.push(DrawerAction::GuardApplyHosts);
+                                        } else {
+                                            let desc = if proto == hosts::DnsUpstreamProtocol::Doh {
+                                                format!("加密 DoH：{}", st.hosts_cfg.dns_doh_url)
+                                            } else {
+                                                format!("普通 UDP：{}", st.hosts_cfg.dns_upstream)
+                                            };
+                                            actions.push(DrawerAction::Toast {
+                                                title: "已保存上游协议".to_string(),
+                                                desc: Some(desc),
+                                                tone: Tone::Success,
+                                            });
+                                        }
+                                    } else {
+                                        st.hosts_cfg.dns_upstream_protocol = prev_proto;
+                                        st.hosts_cfg.dns_doh_url = prev_url;
+                                    }
+                                }
+                            });
+                        if st.hosts_cfg.dns_upstream_protocol == hosts::DnsUpstreamProtocol::Doh {
+                            ui.text("加密 DoH 上游（RFC 8484，走系统证书链严格校验）：")
+                                .text_sm()
+                                .muted();
+                            ui.row().w_fill().gap(6).children(|ui| {
+                                for (label, url) in [
+                                    ("阿里", "https://dns.alidns.com/dns-query"),
+                                    ("腾讯", "https://doh.pub/dns-query"),
+                                    ("AdGuard", "https://dns.adguard-dns.com/dns-query"),
+                                    ("Cloudflare", "https://cloudflare-dns.com/dns-query"),
+                                ] {
+                                    let selected = st.hosts_cfg.dns_doh_url.trim() == url;
+                                    let btn = ui
+                                        .button(label)
+                                        .small()
+                                        .w_fill()
+                                        .when(selected, |b| b.primary())
+                                        .when(!selected, |b| b.outline());
+                                    if btn.clicked() {
+                                        let prev_url = st.hosts_cfg.dns_doh_url.clone();
+                                        st.hosts_cfg.dns_doh_url = url.to_string();
+                                        if save_intent_checked(&st.hosts_cfg, actions, "DoH 上游") {
+                                            if can_apply_now(&st.hosts_cfg, snap.elevated) {
+                                                actions.push(DrawerAction::GuardApplyHosts);
+                                            } else {
+                                                actions.push(DrawerAction::Toast {
+                                                    title: "已保存 DoH 上游".to_string(),
+                                                    desc: Some(st.hosts_cfg.dns_doh_url.clone()),
+                                                    tone: Tone::Success,
+                                                });
+                                            }
+                                        } else {
+                                            st.hosts_cfg.dns_doh_url = prev_url;
+                                        }
+                                    }
+                                }
+                            });
+                            ui.field("自定义 DoH URL（仅 https://）").children(|ui| {
+                                ui.row().w_fill().gap(6).children(|ui| {
+                                    let _ = ui
+                                        .text_input(&mut st.hosts_cfg.dns_doh_url)
+                                        .placeholder("https://dns.alidns.com/dns-query")
+                                        .w_fill()
+                                        .small();
+                                    if ui.button("应用").outline().small().clicked() {
+                                        match guard::doh::validate_doh_url(&st.hosts_cfg.dns_doh_url) {
+                                            Ok(norm) => {
+                                                st.hosts_cfg.dns_doh_url = norm;
+                                                if save_intent_checked(&st.hosts_cfg, actions, "DoH 上游") {
+                                                    if can_apply_now(&st.hosts_cfg, snap.elevated) {
+                                                        actions.push(DrawerAction::GuardApplyHosts);
+                                                    } else {
+                                                        actions.push(DrawerAction::Toast {
+                                                            title: "已保存 DoH 上游".to_string(),
+                                                            desc: Some(st.hosts_cfg.dns_doh_url.clone()),
+                                                            tone: Tone::Success,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                actions.push(DrawerAction::Toast {
+                                                    title: "DoH 地址无效（未保存）".to_string(),
+                                                    desc: Some(e),
+                                                    tone: Tone::Danger,
+                                                });
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                            ui.text("UDP 上游（当前 dns_upstream）保留为 DoH 失败与自举回退")
+                                .text_sm()
+                                .muted();
+                        }
+                        let udp_hint = if st.hosts_cfg.dns_upstream_protocol == hosts::DnsUpstreamProtocol::Doh {
+                            "UDP 回退上游快捷切换（供 DoH 失败与自举回退使用，自动防自身回环）："
+                        } else {
+                            "快捷切换上游 DNS（用于正常域名转发，自动防自身回环）："
+                        };
+                        ui.text(udp_hint)
                             .text_sm()
                             .muted();
                         ui.row().w_fill().gap(6).children(|ui| {
@@ -508,10 +1159,26 @@ pub fn render_guard_tab(
                                     .when(selected, |b| b.primary())
                                     .when(!selected, |b| b.outline());
                                 if btn.clicked() {
+                                    let prev_upstream = st.hosts_cfg.dns_upstream.clone();
                                     st.hosts_cfg.dns_upstream = ip.to_string();
-                                    let _ = hosts::save_config(&st.hosts_cfg);
-                                    if st.hosts_cfg.enabled {
-                                        actions.push(DrawerAction::GuardApplyHosts);
+                                    if save_intent_checked(&st.hosts_cfg, actions, "上游 DNS") {
+                                        if can_apply_now(&st.hosts_cfg, snap.elevated) {
+                                            actions.push(DrawerAction::GuardApplyHosts);
+                                        } else if !st.hosts_cfg.enabled {
+                                            actions.push(DrawerAction::Toast {
+                                                title: "已保存上游 DNS".to_string(),
+                                                desc: Some(st.hosts_cfg.dns_upstream.clone()),
+                                                tone: Tone::Success,
+                                            });
+                                        } else {
+                                            actions.push(DrawerAction::Toast {
+                                                title: "已保存上游 DNS（待提权后生效）".to_string(),
+                                                desc: Some(st.hosts_cfg.dns_upstream.clone()),
+                                                tone: Tone::Warning,
+                                            });
+                                        }
+                                    } else {
+                                        st.hosts_cfg.dns_upstream = prev_upstream;
                                     }
                                 }
                             }
@@ -524,15 +1191,17 @@ pub fn render_guard_tab(
                                     .w_fill()
                                     .small();
                                 if ui.button("应用").outline().small().clicked() {
-                                    let _ = hosts::save_config(&st.hosts_cfg);
-                                    if st.hosts_cfg.enabled {
-                                        actions.push(DrawerAction::GuardApplyHosts);
-                                    } else {
-                                        actions.push(DrawerAction::Toast {
-                                            title: "已保存上游 DNS".to_string(),
-                                            desc: Some(st.hosts_cfg.dns_upstream.clone()),
-                                            tone: Tone::Success,
-                                        });
+                                    // 文本输入是未提交草稿：保存失败不回滚输入框内容，只提示错误。
+                                    if save_intent_checked(&st.hosts_cfg, actions, "上游 DNS") {
+                                        if can_apply_now(&st.hosts_cfg, snap.elevated) {
+                                            actions.push(DrawerAction::GuardApplyHosts);
+                                        } else {
+                                            actions.push(DrawerAction::Toast {
+                                                title: "已保存上游 DNS".to_string(),
+                                                desc: Some(st.hosts_cfg.dns_upstream.clone()),
+                                                tone: Tone::Success,
+                                            });
+                                        }
                                     }
                                 }
                             });
@@ -554,10 +1223,14 @@ pub fn render_guard_tab(
                                         g.item(DnsBlockMode::NxDomain, "NXDOMAIN");
                                     })
                                 {
+                                    let prev_mode = st.hosts_cfg.dns_block_mode;
                                     st.hosts_cfg.dns_block_mode = bmode;
-                                    let _ = hosts::save_config(&st.hosts_cfg);
-                                    if st.hosts_cfg.enabled {
-                                        actions.push(DrawerAction::GuardApplyHosts);
+                                    if save_intent_checked(&st.hosts_cfg, actions, "拦截回复方式") {
+                                        if can_apply_now(&st.hosts_cfg, snap.elevated) {
+                                            actions.push(DrawerAction::GuardApplyHosts);
+                                        }
+                                    } else {
+                                        st.hosts_cfg.dns_block_mode = prev_mode;
                                     }
                                 }
                             });
@@ -567,16 +1240,21 @@ pub fn render_guard_tab(
                                     ui.row().w_fill().gap(6).children(|ui| {
                                         let _ = ui
                                             .text_input(&mut st.dns_port_text)
-                                            .placeholder("5353")
+                                            .placeholder("15353")
                                             .w_fill()
                                             .small();
                                         if ui.button("更新端口").outline().small().clicked() {
                                             match st.dns_port_text.trim().parse::<u16>() {
                                                 Ok(p) if p >= 53 => {
+                                                    let prev_port = st.hosts_cfg.dns_listen_port;
                                                     st.hosts_cfg.dns_listen_port = p;
-                                                    let _ = hosts::save_config(&st.hosts_cfg);
-                                                    if st.hosts_cfg.enabled {
-                                                        actions.push(DrawerAction::GuardApplyHosts);
+                                                    if save_intent_checked(&st.hosts_cfg, actions, "监听端口") {
+                                                        if can_apply_now(&st.hosts_cfg, snap.elevated) {
+                                                            actions.push(DrawerAction::GuardApplyHosts);
+                                                        }
+                                                    } else {
+                                                        // 保留输入框文本供重试，只回滚已保存意图。
+                                                        st.hosts_cfg.dns_listen_port = prev_port;
                                                     }
                                                 }
                                                 _ => actions.push(DrawerAction::Toast {
@@ -591,6 +1269,147 @@ pub fn render_guard_tab(
                         }
                     });
                 });
+
+                // 折叠：免证书 HTTP 代理（CONNECT 域名级过滤，绕过加速器对本机 UDP 53 的拦截）
+                ui.collapsible("免证书 HTTP 代理（绕过加速器 UDP 53 拦截）")
+                    .children(|ui| {
+                        ui.column().w_fill().gap(8).children(|ui| {
+                            ui.text("仅监听 127.0.0.1：不解析 TLS 内容、不安装根证书，只在 CONNECT / HTTP Host 域名命中规则时拒绝连接。")
+                                .text_sm()
+                                .muted();
+
+                            if ui
+                                .switch(
+                                    &mut st.hosts_cfg.http_proxy_enabled,
+                                    "启用 HTTP 代理监听（127.0.0.1，免证书）",
+                                )
+                                .changed()
+                            {
+                                let prev = !st.hosts_cfg.http_proxy_enabled;
+                                if save_intent_checked(&st.hosts_cfg, actions, "HTTP 代理监听") {
+                                    if can_apply_now(&st.hosts_cfg, snap.elevated)
+                                        || g.http_proxy_running
+                                        || st.hosts_cfg.http_proxy_manage_system
+                                    {
+                                        actions.push(DrawerAction::GuardApplyHosts);
+                                    } else {
+                                        actions.push(DrawerAction::Toast {
+                                            title: "已保存 HTTP 代理监听设置".to_string(),
+                                            desc: Some("当前守护未运行或需提权，开启本地 DNS 守护后自动生效".to_string()),
+                                            tone: Tone::Success,
+                                        });
+                                    }
+                                } else {
+                                    st.hosts_cfg.http_proxy_enabled = prev;
+                                }
+                            }
+
+                            ui.field("HTTP 代理监听端口（1024 ~ 65535）").children(|ui| {
+                                ui.row().w_fill().gap(6).children(|ui| {
+                                    let _ = ui
+                                        .text_input(&mut st.http_proxy_port_text)
+                                        .placeholder("15380")
+                                        .w_fill()
+                                        .small();
+                                    if ui.button("应用端口").outline().small().clicked() {
+                                        match st.http_proxy_port_text.trim().parse::<u16>() {
+                                            Ok(p) if (1024..=65535).contains(&p) && p != st.hosts_cfg.dns_listen_port => {
+                                                let prev_port = st.hosts_cfg.http_proxy_port;
+                                                st.hosts_cfg.http_proxy_port = p;
+                                                if save_intent_checked(&st.hosts_cfg, actions, "HTTP 代理端口") {
+                                                    if can_apply_now(&st.hosts_cfg, snap.elevated) || g.http_proxy_running {
+                                                        actions.push(DrawerAction::GuardApplyHosts);
+                                                    } else {
+                                                        actions.push(DrawerAction::Toast {
+                                                            title: "已保存 HTTP 代理端口".to_string(),
+                                                            desc: Some(format!("端口 {p}（开启守护后生效）")),
+                                                            tone: Tone::Success,
+                                                        });
+                                                    }
+                                                } else {
+                                                    st.hosts_cfg.http_proxy_port = prev_port;
+                                                }
+                                            }
+                                            _ => actions.push(DrawerAction::Toast {
+                                                title: "HTTP 代理端口无效".to_string(),
+                                                desc: Some(format!(
+                                                    "请输入 1024 ~ 65535 之间的端口，且不能与 DNS 监听端口（{}）相同",
+                                                    st.hosts_cfg.dns_listen_port
+                                                )),
+                                                tone: Tone::Warning,
+                                            }),
+                                        }
+                                    }
+                                });
+                            });
+
+                            if ui
+                                .switch(
+                                    &mut st.hosts_cfg.http_proxy_manage_system,
+                                    "设为 Windows 系统代理（自动备份，关闭自动恢复）",
+                                )
+                                .changed()
+                            {
+                                let prev_manage = !st.hosts_cfg.http_proxy_manage_system;
+                                let prev_enabled = st.hosts_cfg.http_proxy_enabled;
+                                let mut linked = false;
+                                if st.hosts_cfg.http_proxy_manage_system && !st.hosts_cfg.http_proxy_enabled {
+                                    st.hosts_cfg.http_proxy_enabled = true;
+                                    linked = true;
+                                }
+                                if save_intent_checked(&st.hosts_cfg, actions, "系统代理设置") {
+                                    if linked {
+                                        actions.push(DrawerAction::Toast {
+                                            title: "已联动开启本地 HTTP 代理监听".to_string(),
+                                            desc: Some("系统代理需依赖本地监听端口，已一并启用并保存".to_string()),
+                                            tone: Tone::Success,
+                                        });
+                                    }
+                                    if can_apply_now(&st.hosts_cfg, snap.elevated)
+                                        || g.http_proxy_running
+                                        || !st.hosts_cfg.http_proxy_manage_system
+                                    {
+                                        actions.push(DrawerAction::GuardApplyHosts);
+                                    } else if !linked {
+                                        actions.push(DrawerAction::Toast {
+                                            title: "已保存系统代理设置".to_string(),
+                                            desc: Some("开启本地 DNS 守护后生效；关闭/退出会自动恢复原系统代理".to_string()),
+                                            tone: Tone::Success,
+                                        });
+                                    }
+                                } else {
+                                    st.hosts_cfg.http_proxy_manage_system = prev_manage;
+                                    st.hosts_cfg.http_proxy_enabled = prev_enabled;
+                                }
+                            }
+                            ui.text("说明：只过滤走系统代理的浏览器/软件，HTTPS 域名在 CONNECT 阶段拦截；关闭/退出会恢复原系统代理（如 Clash 7897 配置）。")
+                                .text_sm()
+                                .muted();
+
+                            let proxy_status_line = if g.http_proxy_running {
+                                format!(
+                                    "运行中 127.0.0.1:{} · 本次拦截 {} 次 · 活跃连接 {}",
+                                    g.http_proxy_port,
+                                    fmt_count(g.http_proxy_blocked_session),
+                                    g.http_proxy_active_conns
+                                )
+                            } else {
+                                let reason = if !st.hosts_cfg.http_proxy_enabled {
+                                    "开关未启用".to_string()
+                                } else if let Some(err) = guard::http_proxy_last_error() {
+                                    format!("未启动/已安全收敛：{err}")
+                                } else if !st.hosts_cfg.enabled {
+                                    "域名守护总开关未开启，当前仅保存了配置意图".to_string()
+                                } else if !g.dns_running {
+                                    "本地 DNS 监听未就绪".to_string()
+                                } else {
+                                    "待应用或正在后台协调".to_string()
+                                };
+                                format!("未运行（{reason}）")
+                            };
+                            ui.text(proxy_status_line).text_sm().muted();
+                        });
+                    });
             } else {
                 // 轻量 Hosts 模式操作条
                 ui.row().w_fill().gap(6).children(|ui| {
@@ -612,7 +1431,7 @@ pub fn render_guard_tab(
                         .icon(IconName::Zap)
                         .outline()
                         .small()
-                        .disabled(!snap.elevated || st.hosts_busy)
+                        .disabled(!snap.elevated)
                         .clicked()
                     {
                         actions.push(DrawerAction::GuardApplyHosts);
@@ -624,7 +1443,7 @@ pub fn render_guard_tab(
                         .icon(IconName::Close)
                         .outline()
                         .small()
-                        .disabled(!snap.elevated || st.hosts_busy)
+                        .disabled(!snap.elevated)
                         .w_fill()
                         .clicked()
                     {
@@ -658,6 +1477,8 @@ pub fn render_guard_tab(
             ui.text("规则库来源（兼容 AdGuard / anti-AD / Hosts / Dnsmasq / Clash / 纯域名）：")
                 .text_sm()
                 .font_medium();
+            // 保存失败时回滚到本帧编辑前；保存成功才保留编辑，不整份覆盖草稿。
+            let sources_before = st.hosts_cfg.sources.clone();
             let mut src_dirty = false;
             let mut remove_src_idx: Option<usize> = None;
             ui.column().w_fill().gap(6).children(|ui| {
@@ -703,6 +1524,7 @@ pub fn render_guard_tab(
                                                 .icon_only()
                                                 .ghost()
                                                 .small()
+                                                .tooltip("删除该规则源")
                                                 .clicked()
                                         {
                                             remove_src_idx = Some(idx);
@@ -723,9 +1545,13 @@ pub fn render_guard_tab(
                                 .muted();
                             }
                             if let Some(ref err) = src.last_error {
-                                ui.text(format!("拉取失败：{err}"))
-                                    .text_sm()
-                                    .text_color(t.danger);
+                                let stage = src.refresh_stage_label();
+                                let msg = if stage.is_empty() {
+                                    format!("拉取失败：{err}")
+                                } else {
+                                    format!("{stage}：{err}")
+                                };
+                                ui.text(msg).text_sm().text_color(t.danger);
                             }
                         });
                 }
@@ -734,12 +1560,8 @@ pub fn render_guard_tab(
                 st.hosts_cfg.sources.remove(i);
                 src_dirty = true;
             }
-            if src_dirty && let Err(e) = hosts::save_config(&st.hosts_cfg) {
-                actions.push(DrawerAction::Toast {
-                    title: "保存规则源失败".to_string(),
-                    desc: Some(e),
-                    tone: Tone::Danger,
-                });
+            if src_dirty && !save_intent_checked(&st.hosts_cfg, actions, "规则源") {
+                st.hosts_cfg.sources = sources_before;
             }
 
             // 折叠：添加自定义现成规则库（URL 订阅 / 本地文件）
@@ -812,18 +1634,20 @@ pub fn render_guard_tab(
                                     });
                                 } else {
                                     st.hosts_cfg.user_rules.push(line);
-                                    st.new_domain_rule.clear();
-                                    let _ = hosts::save_config(&st.hosts_cfg);
-                                    if st.hosts_cfg.enabled
-                                        && (!needs_admin || snap.elevated)
-                                    {
-                                        actions.push(DrawerAction::GuardApplyHosts);
+                                    if save_intent_checked(&st.hosts_cfg, actions, "自定义域名规则") {
+                                        // 只有真正落盘成功才清空输入框，失败时保留未提交编辑供重试。
+                                        st.new_domain_rule.clear();
+                                        if can_apply_now(&st.hosts_cfg, snap.elevated) {
+                                            actions.push(DrawerAction::GuardApplyHosts);
+                                        } else {
+                                            actions.push(DrawerAction::Toast {
+                                                title: "已添加自定义域名规则".to_string(),
+                                                desc: None,
+                                                tone: Tone::Success,
+                                            });
+                                        }
                                     } else {
-                                        actions.push(DrawerAction::Toast {
-                                            title: "已添加自定义域名规则".to_string(),
-                                            desc: None,
-                                            tone: Tone::Success,
-                                        });
+                                        st.hosts_cfg.user_rules.pop();
                                     }
                                 }
                             }
@@ -867,10 +1691,13 @@ pub fn render_guard_tab(
                             });
                     }
                     if let Some(i) = remove_rule {
-                        st.hosts_cfg.user_rules.remove(i);
-                        let _ = hosts::save_config(&st.hosts_cfg);
-                        if st.hosts_cfg.enabled && (!needs_admin || snap.elevated) {
-                            actions.push(DrawerAction::GuardApplyHosts);
+                        let removed = st.hosts_cfg.user_rules.remove(i);
+                        if save_intent_checked(&st.hosts_cfg, actions, "自定义域名规则") {
+                            if can_apply_now(&st.hosts_cfg, snap.elevated) {
+                                actions.push(DrawerAction::GuardApplyHosts);
+                            }
+                        } else {
+                            st.hosts_cfg.user_rules.insert(i, removed);
                         }
                     }
                 });
@@ -964,15 +1791,21 @@ pub fn render_guard_tab(
                     .small()
                     .clicked()
                 {
-                    let _ = popup::save_config(&st.popup_cfg);
-                    match main_window::open_config_file("popup_guard.json", "{}") {
-                        Ok(p) => actions.push(DrawerAction::Toast {
-                            title: "已打开弹窗规则文件".to_string(),
-                            desc: Some(p.display().to_string()),
-                            tone: Tone::Neutral,
-                        }),
+                    match popup::save_config(&st.popup_cfg) {
+                        Ok(()) => match main_window::open_config_file("popup_guard.json", "{}") {
+                            Ok(p) => actions.push(DrawerAction::Toast {
+                                title: "已打开弹窗规则文件".to_string(),
+                                desc: Some(p.display().to_string()),
+                                tone: Tone::Neutral,
+                            }),
+                            Err(e) => actions.push(DrawerAction::Toast {
+                                title: "打开失败".to_string(),
+                                desc: Some(e),
+                                tone: Tone::Danger,
+                            }),
+                        },
                         Err(e) => actions.push(DrawerAction::Toast {
-                            title: "打开失败".to_string(),
+                            title: "保存弹窗守护配置失败".to_string(),
                             desc: Some(e),
                             tone: Tone::Danger,
                         }),
@@ -1266,6 +2099,7 @@ pub fn render_guard_tab(
                                         .icon_only()
                                         .ghost()
                                         .small()
+                                        .tooltip("删除该弹窗规则")
                                         .clicked()
                                 {
                                     remove_rule_idx = Some(idx);
@@ -1308,4 +2142,83 @@ pub fn render_guard_tab(
             });
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_unix_utc_handles_zero_leap_and_normal_dates() {
+        assert_eq!(format_unix_utc(0), "暂无");
+        assert_eq!(format_unix_utc(-10), "暂无");
+        assert_eq!(format_unix_utc(1), "1970-01-01 00:00:01 UTC");
+        // 2024-02-29 12:34:56 UTC
+        assert_eq!(format_unix_utc(1_709_210_096), "2024-02-29 12:34:56 UTC");
+        // 2027-01-01 00:00:00 UTC
+        assert_eq!(format_unix_utc(1_798_761_600), "2027-01-01 00:00:00 UTC");
+    }
+
+    #[test]
+    fn persisted_last_error_only_surfaces_when_memory_error_is_empty() {
+        let mut g = GuardSnapshot {
+            domain_engine: DomainGuardEngine::LocalDns,
+            dns_running: false,
+            dns_last_error: None,
+            hosts_last_error: Some("上次 10060 超时".to_string()),
+            ..GuardSnapshot::default()
+        };
+        assert_eq!(persisted_last_error(&g), Some("上次 10060 超时"));
+
+        g.dns_last_error = Some("当前错误".to_string());
+        assert_eq!(persisted_last_error(&g), None);
+
+        g.dns_last_error = None;
+        g.dns_running = true;
+        assert_eq!(persisted_last_error(&g), None);
+
+        g.dns_running = false;
+        g.domain_engine = DomainGuardEngine::Hosts;
+        assert_eq!(persisted_last_error(&g), None);
+    }
+
+    #[test]
+    fn should_show_dns_fallback_respects_flag_and_error_text() {
+        let mut g = GuardSnapshot {
+            domain_engine: DomainGuardEngine::LocalDns,
+            dns_fallback_suggested: true,
+            ..GuardSnapshot::default()
+        };
+        assert!(should_show_dns_fallback(&g, true, true, None, None));
+        assert!(!should_show_dns_fallback(&g, false, false, None, None));
+
+        g.dns_fallback_suggested = false;
+        assert!(should_show_dns_fallback(
+            &g,
+            true,
+            true,
+            Some("loopback_sport53_blocked=true"),
+            None
+        ));
+        assert!(should_show_dns_fallback(
+            &g,
+            true,
+            true,
+            None,
+            Some("os error 10060")
+        ));
+        assert!(!should_show_dns_fallback(&g, true, false, Some("10060"), None));
+        g.dns_takeover_active = true;
+        assert!(!should_show_dns_fallback(&g, true, true, Some("10060"), None));
+    }
+
+    #[test]
+    fn listen_only_target_port_matches_intent_transform() {
+        assert_eq!(listen_only_target_port(0), guard::LISTEN_ONLY_FALLBACK_PORT);
+        assert_eq!(listen_only_target_port(53), guard::LISTEN_ONLY_FALLBACK_PORT);
+        assert_eq!(listen_only_target_port(15353), 15353);
+        assert_eq!(listen_only_target_port(1053), 1053);
+        // 自定义 5353 非默认回退端口（非 0 非 53），切换仅监听意图时仍保留不覆盖。
+        assert_eq!(listen_only_target_port(5353), 5353);
+    }
 }

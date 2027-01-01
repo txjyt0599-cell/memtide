@@ -1,4 +1,6 @@
 //! EcoQoS 后台节流——参考 EnergyStarX (JasonWei512/EnergyStarX) 规则与 Windows 进程电源节流 API。
+//!
+//! EcoQoS 节流实现参考 EnergyStarX 公开源码（JasonWei512/EnergyStarX）。
 //! - EcoQoS：`SetProcessInformation(ProcessPowerThrottling, PROCESS_POWER_THROTTLING_STATE{1, EXECUTION_SPEED, EXECUTION_SPEED|0})`
 //!   + `SetPriorityClass(IDLE_PRIORITY_CLASS / 原优先级)`。
 //! - 状态机：`EnergyThrottleEnable=false` 或 `EnergyPaused` → stopped（全部恢复）；
@@ -41,7 +43,7 @@ const TICK: Duration = Duration::from_secs(1);
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(300);
 const NORMAL_PRIORITY_CLASS: u32 = 0x20;
 
-/// 默认白名单（EnergyStarX 默认 25 项 + 本工具 + 代理/实时音视频/反作弊/虚拟化/输入法）。
+/// 默认白名单（EnergyStarX 英文默认 25 项 + 本工具 + DSH/AGY + 代理/实时音视频/反作弊/虚拟化/输入法）。
 pub const DEFAULT_WHITELIST: &[&str] = &[
     // EnergyStarX 原版默认白名单
     "energystar.exe",
@@ -69,9 +71,13 @@ pub const DEFAULT_WHITELIST: &[&str] = &[
     "svchost.exe",
     "wudfrd.exe",
     "firefox.exe",
-    // 本工具核心进程
+    // 本工具与 DSH / AGY 核心运行时
     "memtide.exe",
     "memreduct-rs.exe",
+    "node.exe",
+    "dsh-*.exe",
+    "agy.exe",
+    "agy-*.exe",
     // 实时音频 / 串流 / 代理 / 反作弊 / 虚拟化 / 常见中文输入法
     "audiodg.exe",
     "obs64.exe",
@@ -215,6 +221,7 @@ pub(crate) fn classify_background(pid: u32, name: &str, session: u32, env: &Rule
         return Verdict::Protected;
     }
     if HARD_PROTECTED_NAMES.contains(&lower.as_str())
+        || lower.starts_with("dsh")
         || lower.starts_with("memtide")
         || lower.starts_with("memreduct")
         || lower.starts_with("energystar")
@@ -878,7 +885,7 @@ mod tests {
     fn default_whitelist_and_status_matrix() {
         assert!(DEFAULT_WHITELIST.len() >= 27);
         let wl = ProcessList::from_names(DEFAULT_WHITELIST);
-        assert!(wl.contains("mihomo-alpha.exe"));
+        assert!(wl.contains("dsh-cua-windows.exe"));
         assert!(wl.contains("EasyAntiCheat_EOS.exe"));
         assert!(wl.contains("vmmemWSL"));
         assert_eq!(decide_status(false, false, true, true), ThrottleStatus::Stopped);
